@@ -4247,6 +4247,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_DEEP_CTX"));
     add_opt(common_arg(
+        {"--spec-draft-busy-slots"}, "N",
+        string_format("number of generating slots from which --spec-draft-n-max-busy applies (default: %d, 0 = off)", params.speculative.draft.n_busy_slots),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.n_busy_slots = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_BUSY_SLOTS"));
+    add_opt(common_arg(
+        {"--spec-draft-n-max-busy"}, "N",
+        string_format("draft at most N tokens while --spec-draft-busy-slots or more slots are generating (default: %d, 0 = no drafts then)", params.speculative.draft.n_max_busy),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.n_max_busy = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX_BUSY"));
+    add_opt(common_arg(
         {"--spec-draft-lookup-n-min"}, "N",
         string_format("extend a draft with the tokens that followed the longest earlier occurrence of the context's tail, "
                       "if at least N tokens match, the draft included (default: %d, 0 = off)", params.speculative.draft.lookup_n_min),

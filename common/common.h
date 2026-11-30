@@ -353,6 +353,11 @@ struct common_params_speculative_draft {
     int32_t n_max_deep = 0;
     int32_t n_ctx_deep = 0;
 
+    // while at least n_busy_slots slots are generating, draft at most n_max_busy (n_busy_slots = 0: off): verifying the
+    // drafts of many slots can cost more than the accepted tokens save, while one slot alone still drafts n_max
+    int32_t n_busy_slots = 0;
+    int32_t n_max_busy   = 0;
+
     // extend a draft with the tokens that followed the longest earlier occurrence of the context's tail (the draft
     // included, at least lookup_n_min tokens; 0 = off), up to lookup_n_max draft tokens in total
     int32_t lookup_n_min = 0;
