@@ -2782,6 +2782,7 @@ static __dpct_inline__ sycl::int2 get_int_from_mxfp4_nz(const int q4) {
 // each weight int once for all the tokens of its group. A sub-group computes R consecutive rows together, so the
 // grouping is paid once for R rows (one row is only ~5 loop steps) and the loads of R rows are in flight at once.
 // x / n_used is taken as a float product: exact for the slot counts allowed (< 256).
+// n_chunks: a sub-group computes that many chunks of R rows one after another, so the grouping is paid once for all.
 template <int R, bool SOA>
 static void mul_mat_vec_nvfp4_moe_dedup(const void * __restrict__ vx_base, const void * __restrict__ vy_base,
                                         float * __restrict__ dst_base, const int32_t * __restrict__ ids_dev,
@@ -2789,11 +2790,13 @@ static void mul_mat_vec_nvfp4_moe_dedup(const void * __restrict__ vx_base, const
                                         const int n_used, const size_t expert_weight_stride,
                                         const size_t dst_row_stride, const size_t src1_row_stride,
                                         const size_t ids_row_stride, const size_t dst_tok_stride,
-                                        const size_t src1_tok_stride, const sycl::nd_item<3> & item_ct1) {
+                                        const size_t src1_tok_stride, const int n_chunks,
+                                        const sycl::nd_item<3> & item_ct1) {
     constexpr int M     = MOE_DEDUP_MAXM;
     const int     slot  = item_ct1.get_group(1);
-    const int     row0  = (item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1)) * R;
-    if (row0 >= nrows) {
+    const int     row_b = (item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1)) * R * n_chunks;
+    const int     row_e = sycl::min(row_b + R * n_chunks, nrows);
+    if (row_b >= nrows) {
         return;
     }
     const auto  sg      = item_ct1.get_sub_group();
@@ -2813,8 +2816,8 @@ static void mul_mat_vec_nvfp4_moe_dedup(const void * __restrict__ vx_base, const
     if (i02 < 0) { // skipped slot
         if (lane == 0) {
             float * dst = (float *) ((char *) dst_base + slot_off(slot, dst_tok_stride, dst_row_stride));
-            for (int r = 0; r < R && row0 + r < nrows; ++r) {
-                dst[row0 + r] = 0.0f;
+            for (int row = row_b; row < row_e; ++row) {
+                dst[row] = 0.0f;
             }
         }
         return;
@@ -2865,90 +2868,92 @@ static void mul_mat_vec_nvfp4_moe_dedup(const void * __restrict__ vx_base, const
     // lane's 16 code bytes (ints iqs .. iqs + 3) are one aligned 16-byte load and its two scales one 2-byte load.
     const char *        xe = (const char *) vx_base + (size_t) i02 * expert_weight_stride;
     const size_t        d_stream = (size_t) nrows * blocks_per_row * (QK_NVFP4 / 2);
-    const block_nvfp4 * xr[R];
-    size_t              rb[R]; // SOA: the row's first block index
+    for (int row0 = row_b; row0 < row_e; row0 += R) {
+        const block_nvfp4 * xr[R];
+        size_t              rb[R]; // SOA: the row's first block index
 #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        const int row = row0 + r < nrows ? row0 + r : row0;
-        xr[r] = (const block_nvfp4 *) xe + (size_t) row * blocks_per_row;
-        rb[r] = (size_t) row * blocks_per_row;
-    }
-    float tmp[R][M];
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-#pragma unroll
-        for (int j = 0; j < M; ++j) {
-            tmp[r][j] = 0.0f;
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r < nrows ? row0 + r : row0;
+            xr[r] = (const block_nvfp4 *) xe + (size_t) row * blocks_per_row;
+            rb[r] = (size_t) row * blocks_per_row;
         }
-    }
-    for (int ib = lane / 2; ib < blocks_per_row; ib += WARP_SIZE / 2) {
-        sycl::int4 q4[R];
-        uint32_t   d2[R];
-        if constexpr (SOA) {
+        float tmp[R][M];
 #pragma unroll
-            for (int r = 0; r < R; ++r) {
-                q4[r] = *(const sycl::int4 *) (xe + (rb[r] + ib) * (QK_NVFP4 / 2) + iqs * sizeof(int));
-                d2[r] = *(const uint16_t *) (xe + d_stream + (rb[r] + ib) * (QK_NVFP4 / QK_NVFP4_SUB) + iqs / 2);
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int j = 0; j < M; ++j) {
+                tmp[r][j] = 0.0f;
             }
         }
+        for (int ib = lane / 2; ib < blocks_per_row; ib += WARP_SIZE / 2) {
+            sycl::int4 q4[R];
+            uint32_t   d2[R];
+            if constexpr (SOA) {
 #pragma unroll
-        for (int h = 0; h < VDR_NVFP4_Q8_1_MMVQ / 2; ++h) {
-            const int iqs0 = iqs + 2 * h;
-            const int is   = iqs0 >> 1;
-            const int qb   = ib * (QK_NVFP4 / QK8_1) + (is >> 1);
-            const int i8   = (is & 1) << 2;
-            sycl::int2 v0[R];
-            sycl::int2 v1[R];
-            float      dw[R];
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                if constexpr (SOA) {
-                    v0[r] = get_int_from_mxfp4_nz(h == 0 ? q4[r].x() : q4[r].z());
-                    v1[r] = get_int_from_mxfp4_nz(h == 0 ? q4[r].y() : q4[r].w());
-                    dw[r] = ggml_sycl_ue4m3_to_fp32((uint8_t) (d2[r] >> (8 * h)));
-                } else {
-                    const block_nvfp4 * bx = xr[r] + ib;
-                    v0[r] = get_int_from_mxfp4(get_int_b4(bx->qs, iqs0));
-                    v1[r] = get_int_from_mxfp4(get_int_b4(bx->qs, iqs0 + 1));
-                    dw[r] = ggml_sycl_ue4m3_to_fp32(bx->d[is]);
+                for (int r = 0; r < R; ++r) {
+                    q4[r] = *(const sycl::int4 *) (xe + (rb[r] + ib) * (QK_NVFP4 / 2) + iqs * sizeof(int));
+                    d2[r] = *(const uint16_t *) (xe + d_stream + (rb[r] + ib) * (QK_NVFP4 / QK_NVFP4_SUB) + iqs / 2);
                 }
             }
 #pragma unroll
-            for (int j = 0; j < M; ++j) {
-                if (j < cnt) {
-                    // src1 rows in the SoA layout (quantize_and_reorder_q8_1_soa): the 4 ints are one aligned 16-byte load
-                    const char *     yr = (const char *) vy_base + yo[j];
-                    const sycl::int4 a  = *(const sycl::int4 *) (yr + qb * QK8_1 + i8 * (int) sizeof(int));
-                    const int   a0 = a.x();
-                    const int   a1 = a.y();
-                    const int   a2 = a.z();
-                    const int   a3 = a.w();
-                    const float d8 = (float) ((const sycl::half2 *) (yr + ncols))[qb][0];
+            for (int h = 0; h < VDR_NVFP4_Q8_1_MMVQ / 2; ++h) {
+                const int iqs0 = iqs + 2 * h;
+                const int is   = iqs0 >> 1;
+                const int qb   = ib * (QK_NVFP4 / QK8_1) + (is >> 1);
+                const int i8   = (is & 1) << 2;
+                sycl::int2 v0[R];
+                sycl::int2 v1[R];
+                float      dw[R];
 #pragma unroll
-                    for (int r = 0; r < R; ++r) {
-                        int sumi = ggml_sycl_dp4a(v0[r].x(), a0, 0);
-                        sumi     = ggml_sycl_dp4a(v0[r].y(), a2, sumi);
-                        sumi     = ggml_sycl_dp4a(v1[r].x(), a1, sumi);
-                        sumi     = ggml_sycl_dp4a(v1[r].y(), a3, sumi);
-                        tmp[r][j] += dw[r] * d8 * (float) sumi;
+                for (int r = 0; r < R; ++r) {
+                    if constexpr (SOA) {
+                        v0[r] = get_int_from_mxfp4_nz(h == 0 ? q4[r].x() : q4[r].z());
+                        v1[r] = get_int_from_mxfp4_nz(h == 0 ? q4[r].y() : q4[r].w());
+                        dw[r] = ggml_sycl_ue4m3_to_fp32((uint8_t) (d2[r] >> (8 * h)));
+                    } else {
+                        const block_nvfp4 * bx = xr[r] + ib;
+                        v0[r] = get_int_from_mxfp4(get_int_b4(bx->qs, iqs0));
+                        v1[r] = get_int_from_mxfp4(get_int_b4(bx->qs, iqs0 + 1));
+                        dw[r] = ggml_sycl_ue4m3_to_fp32(bx->d[is]);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < M; ++j) {
+                    if (j < cnt) {
+                        // src1 rows in the SoA layout (quantize_and_reorder_q8_1_soa): the 4 ints are one aligned 16-byte load
+                        const char *     yr = (const char *) vy_base + yo[j];
+                        const sycl::int4 a  = *(const sycl::int4 *) (yr + qb * QK8_1 + i8 * (int) sizeof(int));
+                        const int   a0 = a.x();
+                        const int   a1 = a.y();
+                        const int   a2 = a.z();
+                        const int   a3 = a.w();
+                        const float d8 = (float) ((const sycl::half2 *) (yr + ncols))[qb][0];
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+                            int sumi = ggml_sycl_dp4a(v0[r].x(), a0, 0);
+                            sumi     = ggml_sycl_dp4a(v0[r].y(), a2, sumi);
+                            sumi     = ggml_sycl_dp4a(v1[r].x(), a1, sumi);
+                            sumi     = ggml_sycl_dp4a(v1[r].y(), a3, sumi);
+                            tmp[r][j] += dw[r] * d8 * (float) sumi;
+                        }
                     }
                 }
             }
         }
-    }
 #pragma unroll
-    for (int j = 0; j < M; ++j) {
-        if (j < cnt) {
-            float * dst = (float *) ((char *) dst_base + slot_off(sj[j], dst_tok_stride, dst_row_stride));
+        for (int j = 0; j < M; ++j) {
+            if (j < cnt) {
+                float * dst = (float *) ((char *) dst_base + slot_off(sj[j], dst_tok_stride, dst_row_stride));
 #pragma unroll
-            for (int r = 0; r < R; ++r) {
-                float t = tmp[r][j];
+                for (int r = 0; r < R; ++r) {
+                    float t = tmp[r][j];
 #pragma unroll
-                for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
-                    t += dpct::permute_sub_group_by_xor(sg, t, mask);
-                }
-                if (lane == 0 && row0 + r < nrows) {
-                    dst[row0 + r] = t;
+                    for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+                        t += dpct::permute_sub_group_by_xor(sg, t, mask);
+                    }
+                    if (lane == 0 && row0 + r < nrows) {
+                        dst[row0 + r] = t;
+                    }
                 }
             }
         }
@@ -2962,8 +2967,11 @@ static void launch_mul_mat_vec_nvfp4_moe_dedup(const void * vx_base, const void 
                                                size_t src1_row_stride, dpct::queue_ptr stream, int n_tokens,
                                                size_t ids_row_stride, size_t dst_tok_stride,
                                                size_t src1_tok_stride) {
+    // chunks of R rows a sub-group (1 = a grouping for every R rows)
+    static const int     chunks_env  = ggml_sycl_get_env("GGML_SYCL_MOE_NVFP4_CHUNKS", 1);
+    const int            n_chunks    = sycl::max(1, sycl::min(chunks_env, 64));
     const int            n_slots     = n_tokens * n_used;
-    const int            rows_wg     = GGML_SYCL_MMV_Y * R;
+    const int            rows_wg     = GGML_SYCL_MMV_Y * R * n_chunks;
     const int            block_num_y = (nrows + rows_wg - 1) / rows_wg;
     const sycl::range<3> block_nums(1, (unsigned) n_slots, (unsigned) block_num_y);
     const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
@@ -2973,7 +2981,7 @@ static void launch_mul_mat_vec_nvfp4_moe_dedup(const void * vx_base, const void 
                              mul_mat_vec_nvfp4_moe_dedup<R, SOA>(vx_base, vy, dst_base, ids_dev, n_tokens, ncols, nrows,
                                                             n_used, expert_weight_stride, dst_row_stride,
                                                             src1_row_stride, ids_row_stride, dst_tok_stride,
-                                                            src1_tok_stride, item);
+                                                            src1_tok_stride, n_chunks, item);
                          });
     });
 }
