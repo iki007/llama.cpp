@@ -407,6 +407,76 @@ static void test_server_prompt_reuse(testing & t) {
     });
 }
 
+static void test_server_slot_sched(testing & t) {
+    // 8 slots with their own prompts of 10 tokens; slot i was last used at t_last[i]
+    std::vector<server_prompt> prompts(8);
+    for (int i = 0; i < 8; i++) {
+        llama_tokens toks(10);
+        for (int j = 0; j < 10; j++) {
+            toks[j] = 1000 * (i + 1) + j;
+        }
+        prompts[i].tokens = server_tokens(toks, false);
+    }
+
+    auto make_slots = [&](const std::vector<int> & busy, const std::vector<int64_t> & t_last) {
+        std::vector<server_slot_info> res(8);
+        for (int i = 0; i < 8; i++) {
+            res[i].id          = i;
+            res[i].t_last_used = t_last[i];
+            res[i].prompt      = &prompts[i];
+        }
+        for (int id : busy) {
+            res[id].is_processing = true;
+        }
+        return res;
+    };
+
+    auto select = [&](bool compact, const std::vector<server_slot_info> & slots, llama_tokens toks = { 1, 2, 3 }, int id_slot = -1) {
+        server_slot_sched sched;
+        sched.slot_prompt_similarity = 0.1f;
+        sched.compact                = compact;
+
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens  = server_tokens(toks, false);
+        task.id_slot = id_slot;
+        return sched.select(slots, task, {}).id_slot;
+    };
+
+    // slot 6 is the least recently used one, then 4, 1, 7, 3, 2, 5, 0
+    const std::vector<int64_t> t_last = { 8, 3, 6, 5, 2, 7, 1, 4 };
+
+    t.assert_equal("off: least recently used",        6, select(false, make_slots({ 0 }, t_last)));
+    t.assert_equal("off: next one",                   4, select(false, make_slots({ 0, 6 }, t_last)));
+
+    t.assert_equal("no busy slot: least recently used", 6, select(true, make_slots({}, t_last)));
+    t.assert_equal("next to the busy slot",           1, select(true, make_slots({ 0 }, t_last)));
+    t.assert_equal("both sides are equal: LRU",       4, select(true, make_slots({ 3 }, t_last)));
+    t.assert_equal("fills a gap",                     2, select(true, make_slots({ 0, 1, 3 }, t_last)));
+    t.assert_equal("a gap of one before a longer run", 5, select(true, make_slots({ 2, 3, 4, 6 }, t_last)));
+    t.assert_equal("no slot joins the groups: LRU",   4, select(true, make_slots({ 0, 3 }, t_last)));
+    t.assert_equal("only one idle slot",              5, select(true, make_slots({ 0, 1, 2, 3, 4, 6, 7 }, t_last)));
+    t.assert_equal("no idle slot",                   -1, select(true, make_slots({ 0, 1, 2, 3, 4, 5, 6, 7 }, t_last)));
+
+    // a prompt match and a requested slot come first, adjacent or not
+    t.assert_equal("prompt match",                    5, select(true, make_slots({ 0, 1 }, t_last), { 6000, 6001, 6002, 6003 }));
+    t.assert_equal("requested slot",                  7, select(true, make_slots({ 0, 1 }, t_last), { 1, 2, 3 }, 7));
+    t.assert_equal("requested slot is busy",          1, select(true, make_slots({ 0, 1 }, t_last), { 1, 2, 3 }, 1));
+
+    // empty slots stay first among equals, not before adjacency
+    prompts[3].tokens = server_tokens(llama_tokens{}, false);
+    t.assert_equal("empty slot first among equals",   3, select(true, make_slots({}, t_last)));
+    t.assert_equal("adjacent before empty",           1, select(true, make_slots({ 0, 6 }, t_last)));
+    t.assert_equal("off: empty slot first",           3, select(false, make_slots({ 0, 6 }, t_last)));
+
+    // 4 requests that arrive one after another take 4 consecutive slots, whatever was used before
+    std::vector<int> busy;
+    for (int i = 0; i < 4; i++) {
+        busy.push_back(select(true, make_slots(busy, t_last)));
+    }
+    std::sort(busy.begin(), busy.end());
+    t.assert_equal("4 requests, consecutive slots",   3, busy[3] - busy[0]);
+}
+
 static void test_lora_helpers(testing & t) {
     // only pointer identity is used, never dereferenced
     auto * p0 = reinterpret_cast<llama_adapter_lora *>(0x10);
@@ -954,6 +1024,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("server_slot_sched", test_server_slot_sched);
     t.test("server_pipe",   test_server_pipe);
     t.test("decision_escape", test_decision_escape);
     t.test("rerank_template", test_rerank_template);

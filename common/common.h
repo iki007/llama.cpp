@@ -751,6 +751,7 @@ struct common_params {
     bool media_allow_private_urls = false; // allow http(s) media URLs on local or private addresses
 
     float slot_prompt_similarity = 0.1f;
+    bool  slot_compact           = false; // pick idle slots so that the busy slot ids stay consecutive
 
     // batched-bench params
     bool is_pp_shared   = false;

@@ -326,6 +326,25 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
     return res;
 }
 
+// groups of consecutive ids among the busy slots and the slot id_new
+static int count_busy_groups(const std::vector<server_slot_info> & slots, int id_new) {
+    std::vector<int> ids = { id_new };
+    for (const auto & slot : slots) {
+        if (slot.is_processing) {
+            ids.push_back(slot.id);
+        }
+    }
+
+    std::sort(ids.begin(), ids.end());
+
+    int res = 1;
+    for (size_t i = 1; i < ids.size(); i++) {
+        res += ids[i] != ids[i - 1] + 1;
+    }
+
+    return res;
+}
+
 server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora) const {
     const server_slot_info * ret = nullptr;
 
@@ -418,12 +437,19 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // find an empty slot, or the one that has been least recently used
     if (ret == nullptr) {
-        const auto free_slots = get_free_slot_infos(slots, 1, -1);
+        const auto free_slots = get_free_slot_infos(slots, compact ? slots.size() : 1, -1);
 
         if (!free_slots.empty()) {
             ret = free_slots[0];
 
-            SLT_INF(*ret, "selected slot by LRU, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt->n_tokens(), ret->t_last_used);
+            if (compact) {
+                // min_element keeps the first of equal slots: the order of free_slots decides
+                ret = *std::min_element(free_slots.begin(), free_slots.end(), [&](const server_slot_info * a, const server_slot_info * b) {
+                    return count_busy_groups(slots, a->id) < count_busy_groups(slots, b->id);
+                });
+            }
+
+            SLT_INF(*ret, "selected slot by %s, n_tokens = %d, t_last = %" PRId64 "\n", compact ? "compact LRU" : "LRU", ret->prompt->n_tokens(), ret->t_last_used);
 
             update_cache = true;
         }

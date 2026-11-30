@@ -130,6 +130,10 @@ struct server_slot_plan {
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
 
+    // without a prompt match, take the idle slot that leaves the busy ids (with it) in the fewest groups of consecutive ids,
+    // then in the order of get_free_slots. The KV cache streams of a batch must be consecutive, each group is its own ubatch
+    bool compact = false;
+
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
 
