@@ -627,15 +627,18 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     }
 #endif
 
-    // find next empty cell
-    uint32_t next_empty_cell = head;
-
-    for (uint32_t i = 0; i < size; ++i) {
-        if (next_empty_cell >= size) { next_empty_cell -= size; }
-        auto & cell = cells[next_empty_cell];
-        if (cell.is_empty()) { break; }
-        next_empty_cell += 1;
-    }
+    // an empty cell that no sequence of this ubatch has been given yet
+    const auto is_free = [&](uint32_t cell_id, uint32_t n_done) {
+        if (!cells[cell_id].is_empty()) {
+            return false;
+        }
+        for (uint32_t s = 0; s < n_done; ++s) {
+            if (cells[ubatch.seq_id[s*n_seq_tokens][0]].tail == (int32_t) cell_id) {
+                return false;
+            }
+        }
+        return true;
+    };
 
     // find usable cell range
     for (uint32_t s = 0; s < n_seqs; ++s) {
@@ -650,8 +653,21 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             if (cell.seq_id.size() == 1) { has_cell = true; }
         }
         if (!has_cell) {
-            auto & empty_cell = cells[next_empty_cell];
-            GGML_ASSERT(empty_cell.is_empty());
+            // prefer the cell with the index of the sequence: consecutive sequences are then in adjacent cells already, and
+            // the re-order below does not move the cell of a sequence outside of this ubatch, which would lose the rollback
+            // snapshots that sequence may still need. Otherwise take the next empty cell
+            uint32_t cell_id = seq_id;
+            if (!is_free(cell_id, s)) {
+                cell_id = head;
+                for (uint32_t j = 0; j < size; ++j) {
+                    if (cell_id >= size) { cell_id -= size; }
+                    if (is_free(cell_id, s)) { break; }
+                    cell_id += 1;
+                }
+                if (cell_id >= size) { cell_id -= size; }
+            }
+            auto & empty_cell = cells[cell_id];
+            GGML_ASSERT(is_free(cell_id, s));
             // copy old tail into the empty cell
             if (seq_meta.tail >= 0) {
                 auto & orig_cell = cells[seq_meta.tail];
@@ -662,16 +678,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 empty_cell.seq_id.insert(seq_id); // will be overwritten
                 GGML_ASSERT(!orig_cell.is_empty()); // has at least one remaining seq_id
             }
-            seq_meta.tail = next_empty_cell;
-            // find next empty cell
-            if (s + 1 < n_seqs) {
-                for (uint32_t j = 0; j < size; ++j) {
-                    next_empty_cell += 1;
-                    if (next_empty_cell >= size) { next_empty_cell -= size; }
-                    auto & cell = cells[next_empty_cell];
-                    if (cell.is_empty()) { break; }
-                }
-            }
+            seq_meta.tail = cell_id;
         }
         if (min > seq_meta.tail) { min = seq_meta.tail; }
         if (max < seq_meta.tail) { max = seq_meta.tail; }

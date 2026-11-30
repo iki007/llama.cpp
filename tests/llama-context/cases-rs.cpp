@@ -487,11 +487,100 @@ struct case_shared_seq_reserve : ctx_test {
     }
 };
 
+// a draft is decoded for one seq in the same batch as the prompts of two others. The cells of those two are not adjacent,
+// so making them adjacent must not cost the first seq the snapshots it needs to reject its draft
+struct case_rollback_other_seqs : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "rollback_seqs"; }
+
+    const char * description() const override {
+        return "reject a draft after later ubatches of the same batch prepared the cells of other sequences";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr llama_seq_id seq_draft = 3;
+        constexpr llama_pos    n_prefix  = 8;
+        constexpr uint32_t     n_draft   = 3;
+        constexpr float        nmse_eps  = 1e-4f;
+
+        const auto make_ctx = [&]() {
+            ctx_opts opts;
+            opts.n_ctx      = 1024;
+            opts.n_batch    = 64;
+            opts.n_ubatch   = 64;
+            opts.n_seq_max  = 4;
+            opts.n_rs_seq   = n_draft;
+            opts.kv_unified = 0;
+            return mr.ctx(opts);
+        };
+
+        llama_context_ptr ctx_draft = make_ctx();
+        llama_context_ptr ctx_ref   = make_ctx();
+        if (!ctx_draft || !ctx_ref) {
+            return case_result::fail();
+        }
+        if (llama_n_rs_seq(ctx_draft.get()) < n_draft) {
+            return case_result::skip("n_rs_seq is too small");
+        }
+
+        // the order of first use decides the cells: seq 1, then the drafting seq, then seq 0
+        for (llama_context * ctx : { ctx_draft.get(), ctx_ref.get() }) {
+            for (const llama_seq_id seq : { 1, (int) seq_draft, 0 }) {
+                CTX_REQUIRE(decode_gen(ctx, n_vocab, seq, 0, n_prefix), "the prefix decode failed");
+            }
+        }
+
+        // the sampled token of seq_draft (plus its draft), then more prompt tokens of the seqs 0 and 1
+        const auto decode_mixed = [&](llama_context * ctx, uint32_t n_extra) {
+            common_batch batch(ctx);
+            for (uint32_t i = 0; i <= n_extra; ++i) {
+                const llama_pos pos = n_prefix + (llama_pos) i;
+                // the draft tokens differ from the tokens that follow in the end
+                batch.add(gen_token(n_vocab, i == 0 ? seq_draft : seq_draft + 1, pos), pos, seq_draft, true);
+            }
+            for (const llama_seq_id seq : { 0, 1 }) {
+                for (llama_pos pos = n_prefix; pos < 2*n_prefix; ++pos) {
+                    batch.add(gen_token(n_vocab, seq, pos), pos, seq, pos + 1 == 2*n_prefix);
+                }
+            }
+            return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+        };
+
+        CTX_REQUIRE(decode_mixed(ctx_draft.get(), n_draft) && decode_mixed(ctx_ref.get(), 0), "the mixed decode failed");
+
+        CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx_draft.get()), seq_draft, n_prefix + 1, -1),
+                "the draft could not be rejected after the cells of other sequences were prepared");
+
+        // every seq continues as if there had been no draft
+        for (const llama_seq_id seq : { (int) seq_draft, 0, 1 }) {
+            const llama_pos pos = seq == seq_draft ? n_prefix + 1 : 2*n_prefix;
+
+            logits_diff diff;
+            CTX_REQUIRE(decode_one(ctx_draft.get(), gen_token(n_vocab, seq, pos), pos, seq) &&
+                        decode_one(ctx_ref.get(),   gen_token(n_vocab, seq, pos), pos, seq), "the next decode failed");
+
+            const float * l_draft = llama_get_logits_ith(ctx_draft.get(), -1);
+            const float * l_ref   = llama_get_logits_ith(ctx_ref.get(),   -1);
+            CTX_REQUIRE(l_draft != nullptr && l_ref != nullptr, "missing logits");
+
+            diff.add(l_draft, l_ref, n_vocab);
+            CTX_REQUIRE(diff.n_nan == 0 && diff.nmse() <= nmse_eps,
+                    "seq " + std::to_string(seq) + " differs from the reference without a draft (nmse " + std::to_string(diff.nmse()) + ")");
+        }
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
     cases.push_back(std::make_unique<case_rollback>());
     cases.push_back(std::make_unique<case_rollback_bound>());
+    cases.push_back(std::make_unique<case_rollback_other_seqs>());
     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
     cases.push_back(std::make_unique<case_shared_seq_reserve>());
 
