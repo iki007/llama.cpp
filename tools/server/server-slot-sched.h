@@ -124,6 +124,12 @@ struct server_slot_plan {
 
     // save the slot state to the prompt cache, then load the best match for the task
     bool update_cache = false;
+
+    // copy the prompt and state of this idle slot to id_slot (after saving what id_slot holds), -1 = no copy
+    int id_slot_copy = -1;
+
+    // the copy takes over at least half of the prompt of id_slot_copy: reuse that slot before the other idle slots
+    bool copy_takes_over = false;
 };
 
 // decides only, the caller applies the plan
@@ -133,6 +139,10 @@ struct server_slot_sched {
     // without a prompt match, take the idle slot that leaves the busy ids (with it) in the fewest groups of consecutive ids,
     // then in the order of get_free_slots. The KV cache streams of a batch must be consecutive, each group is its own ubatch
     bool compact = false;
+
+    // with compact, do not let a prompt match split the busy ids into more groups: copy a match of at least n_move tokens
+    // to the slot compact picks, process a shorter one again there. 0 = a prompt match always decides
+    int32_t n_move = 0;
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;

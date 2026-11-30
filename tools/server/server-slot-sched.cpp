@@ -372,8 +372,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
     }
 
-    // find the slot that has at least n% prompt similarity
-    if (slot_prompt_similarity != 0.0f) {
+    // an explicit slot and the slots of parallel completions (which copy the state on their own) are never moved
+    const bool can_move = compact && n_move > 0 && task.id_slot == -1 && !task.is_parent() && !task.is_stateless();
+
+    size_t n_match = 0;
+
+    // find the slot that has at least n% prompt similarity (a task that does not reuse its prompt gains nothing from it)
+    if (slot_prompt_similarity != 0.0f && (!can_move || task.params.cache_prompt)) {
         float f_sim_best = 0;
 
         for (const auto & slot : slots) {
@@ -415,6 +420,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             // select the current slot if the criteria match
             if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
                 f_sim_best = f_sim_cur;
+                n_match    = lcp_len;
 
                 ret = &slot;
             }
@@ -432,6 +438,22 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             if (f_keep < 0.5f) {
                 update_cache = true;
             }
+        }
+    }
+
+    // the matching slot would split the busy ids: use the slot that keeps them together
+    if (can_move && ret != nullptr) {
+        const auto free_slots = get_free_slot_infos(slots, slots.size(), ret->id);
+        const auto it = std::min_element(free_slots.begin(), free_slots.end(), [&](const server_slot_info * a, const server_slot_info * b) {
+            return count_busy_groups(slots, a->id) < count_busy_groups(slots, b->id);
+        });
+
+        if (it != free_slots.end() && count_busy_groups(slots, (*it)->id) < count_busy_groups(slots, ret->id)) {
+            const bool copy = n_match >= (size_t) n_move;
+
+            SLT_INF(**it, "selected slot by compact move, n_match = %zu, %s slot %d\n", n_match, copy ? "copy from" : "no copy from", ret->id);
+
+            return { (*it)->id, !copy, copy ? ret->id : -1, copy && 2*n_match >= (size_t) ret->prompt->n_tokens() };
         }
     }
 

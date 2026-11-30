@@ -752,6 +752,7 @@ struct common_params {
 
     float slot_prompt_similarity = 0.1f;
     bool  slot_compact           = false; // pick idle slots so that the busy slot ids stay consecutive
+    int32_t slot_compact_move    = 0;     // with slot_compact: copy a matching prompt of at least this many tokens to such a slot (0 = off)
 
     // batched-bench params
     bool is_pp_shared   = false;

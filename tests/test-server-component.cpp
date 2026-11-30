@@ -462,6 +462,82 @@ static void test_server_slot_sched(testing & t) {
     t.assert_equal("requested slot",                  7, select(true, make_slots({ 0, 1 }, t_last), { 1, 2, 3 }, 7));
     t.assert_equal("requested slot is busy",          1, select(true, make_slots({ 0, 1 }, t_last), { 1, 2, 3 }, 1));
 
+    // --slot-compact-move: { id_slot, id_slot_copy, update_cache }. The prompt of slot i is 1000 * (i + 1) + 0..9
+    auto plan = [&](bool compact, int32_t n_move, const std::vector<int> & busy, int match, int id_slot = -1, bool cache_prompt = true, int n_tokens = 10, bool parent = false) {
+        server_slot_sched sched;
+        sched.slot_prompt_similarity = 0.1f;
+        sched.compact                = compact;
+        sched.n_move                 = n_move;
+
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        llama_tokens toks;
+        for (int j = 0; j < 10; j++) {
+            toks.push_back(match >= 0 && j < n_tokens ? 1000 * (match + 1) + j : 7);
+        }
+        task.tokens              = server_tokens(toks, false);
+        task.id_slot             = id_slot;
+        task.params.cache_prompt = cache_prompt;
+        if (parent) {
+            task.child_tasks.emplace_back(SERVER_TASK_TYPE_COMPLETION);
+        }
+
+        const auto res = sched.select(make_slots(busy, t_last), task, {});
+        return std::to_string(res.id_slot) + " " + std::to_string(res.id_slot_copy) + " " + std::to_string(res.update_cache);
+    };
+
+    // is the source of a move reused first: only if the request matches at least half of its prompt
+    auto takes_over = [&](int32_t n_move, int n_tokens) {
+        server_slot_sched sched;
+        sched.slot_prompt_similarity = 0.1f;
+        sched.compact                = true;
+        sched.n_move                 = n_move;
+
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        llama_tokens toks;
+        for (int j = 0; j < 10; j++) {
+            toks.push_back(j < n_tokens ? 6000 + j : 7);
+        }
+        task.tokens              = server_tokens(toks, false);
+        task.params.cache_prompt = true;
+
+        const auto res = sched.select(make_slots({ 0, 1 }, t_last), task, {});
+        return std::to_string(res.id_slot_copy) + " " + std::to_string(res.copy_takes_over);
+    };
+
+    t.assert_equal("take over: the whole prompt",           std::string("5 1"),  takes_over(4, 10));
+    t.assert_equal("take over: half of the prompt",         std::string("5 1"),  takes_over(4, 5));
+    t.assert_equal("take over: less than half",             std::string("5 0"),  takes_over(4, 4));
+    t.assert_equal("take over: too short for a copy",       std::string("-1 0"), takes_over(6, 5));
+
+    t.assert_equal("move off: the match decides",           std::string("5 -1 0"), plan(true, 0, { 0, 1 }, 5));
+    t.assert_equal("compact off: the match decides",        std::string("5 -1 0"), plan(false, 5, { 0, 1 }, 5));
+    t.assert_equal("move: copied next to the busy slots",   std::string("2 5 0"),  plan(true, 5, { 0, 1 }, 5));
+    t.assert_equal("move: fills the gap",                   std::string("2 7 0"),  plan(true, 5, { 0, 1, 3, 4 }, 7));
+    t.assert_equal("move: exactly the limit",               std::string("2 5 0"),  plan(true, 10, { 0, 1 }, 5));
+    t.assert_equal("too short: processed again",            std::string("2 -1 1"), plan(true, 11, { 0, 1 }, 5));
+    t.assert_equal("short part of the prompt",              std::string("2 -1 1"), plan(true, 5, { 0, 1 }, 5, -1, true, 4));
+    t.assert_equal("the match is adjacent already",         std::string("2 -1 0"), plan(true, 5, { 0, 1 }, 2));
+    t.assert_equal("the match fills the gap itself",        std::string("5 -1 0"), plan(true, 5, { 4, 6 }, 5));
+    t.assert_equal("the match is as good as any",           std::string("4 -1 0"), plan(true, 5, { 0, 3 }, 4));
+    t.assert_equal("nothing is busy: the match decides",    std::string("5 -1 0"), plan(true, 5, {}, 5));
+    t.assert_equal("only the match is idle",                std::string("5 -1 0"), plan(true, 5, { 0, 1, 2, 3, 4, 6, 7 }, 5));
+    t.assert_equal("requested slot: no move",               std::string("5 -1 0"), plan(true, 5, { 0, 1 }, 5, 5));
+    t.assert_equal("parallel completions: no move",         std::string("5 -1 0"), plan(true, 5, { 0, 1 }, 5, -1, true, 10, true));
+    t.assert_equal("no prompt reuse: compact, no copy",     std::string("2 -1 1"), plan(true, 5, { 0, 1 }, 5, -1, false));
+    t.assert_equal("no prompt reuse, move off: the match",  std::string("5 -1 0"), plan(true, 0, { 0, 1 }, 5, -1, false));
+    t.assert_equal("no match: compact",                     std::string("2 -1 1"), plan(true, 5, { 0, 1 }, -1));
+
+    // the 4 scattered chats of 2026-11-29 (matches in slots 1, 3, 5, 7) end up in 4 consecutive slots
+    {
+        std::vector<int> used;
+        for (int match : { 5, 1, 7, 3 }) {
+            used.push_back(std::stoi(plan(true, 5, used, match)));
+        }
+        std::sort(used.begin(), used.end());
+        t.assert_equal("4 scattered matches, consecutive slots", 3, used[3] - used[0]);
+        t.assert_true("4 scattered matches, 4 different slots", std::adjacent_find(used.begin(), used.end()) == used.end());
+    }
+
     // empty slots stay first among equals, not before adjacency
     prompts[3].tokens = server_tokens(llama_tokens{}, false);
     t.assert_equal("empty slot first among equals",   3, select(true, make_slots({}, t_last)));

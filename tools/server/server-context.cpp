@@ -879,6 +879,62 @@ struct server_slot {
         other.prompt = prompt.clone();
     }
 
+    // as copy_prompt_to, but complete on return: a seq_cp between KV streams copies the data only at the next decode, and
+    // this (idle) slot may be overwritten before that. Goes through host memory. On failure the other slot is cleared
+    bool copy_prompt_to_now(server_slot & other) const {
+        GGML_ASSERT(!is_processing() && !other.is_processing() && id != other.id);
+
+        const int64_t t_start = ggml_time_us();
+
+        size_t n_bytes = 0;
+
+        auto copy = [&]() {
+            std::vector<std::pair<llama_context *, std::vector<uint8_t>>> states;
+            for (llama_context * ctx : { ctx_tgt, ctx_dft }) {
+                if (ctx == nullptr) {
+                    continue;
+                }
+
+                std::vector<uint8_t> data(llama_state_seq_get_size_ext(ctx, id, LLAMA_STATE_SEQ_FLAGS_NONE));
+                if (data.empty() || llama_state_seq_get_data_ext(ctx, data.data(), data.size(), id, LLAMA_STATE_SEQ_FLAGS_NONE) != data.size()) {
+                    return false;
+                }
+
+                n_bytes += data.size();
+                states.emplace_back(ctx, std::move(data));
+            }
+
+            // everything is read: the other slot changes only from here on
+            other.prompt_clear();
+
+            for (const auto & [ctx, data] : states) {
+                if (llama_state_seq_set_data_ext(ctx, data.data(), data.size(), other.id, LLAMA_STATE_SEQ_FLAGS_NONE) != data.size()) {
+                    return false;
+                }
+            }
+
+            other.prompt = prompt.clone();
+
+            return true;
+        };
+
+        bool res = false;
+        try {
+            res = copy();
+        } catch (const std::exception & e) {
+            SLT_ERR(other, "failed to copy the state of slot %d: %s\n", id, e.what());
+        }
+
+        if (!res) {
+            SLT_WRN(other, "could not copy the state of slot %d, the prompt is processed again\n", id);
+            other.prompt_clear();
+        } else {
+            SLT_INF(other, "copied %d tokens (%.1f MiB) from slot %d in %.1f ms\n", prompt.n_tokens(), n_bytes / (1024.0 * 1024.0), id, (ggml_time_us() - t_start) / 1000.0);
+        }
+
+        return res;
+    }
+
     void copy_state_to(server_slot & other) const {
         GGML_ASSERT(state == SLOT_STATE_DONE_PROMPT);
 
@@ -1475,6 +1531,7 @@ private:
         // Necessary similarity of prompt for slot selection
         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
         slot_sched.compact                = params_base.slot_compact;
+        slot_sched.n_move                 = params_base.slot_compact_move;
 
         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 
@@ -3028,7 +3085,17 @@ private:
                     }
 
                     // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
+                    if (plan.id_slot_copy != -1) {
+                        // keep what the slot holds, then take over the matching prompt
+                        if (prompt_cache && slot->prompt_save(*prompt_cache)) {
+                            prompt_cache->update();
+                        }
+
+                        server_slot * src = get_slot_by_id(plan.id_slot_copy);
+                        if (src->copy_prompt_to_now(*slot) && plan.copy_takes_over) {
+                            src->t_last_used = -1; // what is left in the source is mostly a duplicate
+                        }
+                    } else if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
                     }
 
