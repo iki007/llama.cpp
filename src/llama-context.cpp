@@ -3515,6 +3515,13 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
         lctx->n_reallocs_diff++;
     } else {
         lctx->n_reallocs_same++;
+
+        // the graph topology changed with the cache size (e.g. the NemoChonk indexer above top_k cells), so the worst-case
+        // plan was replaced by one for the current size. It would be redone for every larger ubatch, and each time wait for
+        // all devices, which stops pipeline parallelism: plan the worst case again on the next decode
+        if (lctx->cparams.pipeline_parallel) {
+            lctx->sched_need_reserve = true;
+        }
     }
 
     LLAMA_LOG_INFO("%s: graph reallocation: nodes = %d (changed = %d), splits = %d, n_same = %d, n_diff = %d\n",

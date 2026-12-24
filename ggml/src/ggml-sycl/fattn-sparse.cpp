@@ -7,6 +7,7 @@
 
 static constexpr int64_t SPARSE_FA_PAD       = 256;
 static constexpr int64_t SPARSE_FA_MIN_RATIO = 2;
+static constexpr int64_t SPARSE_FA_MAX_ROWS  = 8;   // query rows (tokens x streams) handled one by one
 
 extern int g_ggml_sycl_enable_sparse_fa;
 extern int g_ggml_sycl_debug_sparse_fa;
@@ -120,7 +121,8 @@ static bool sparse_fa_applicable(const ggml_tensor * dst, int64_t & n_kv_g_out) 
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
 
-    if (!Q || !K || !V || !mask || ggml_flash_attn_ext_has_bias(dst)) {
+    // src[5]: kv_rows, the mask columns are not cache rows then
+    if (!Q || !K || !V || !mask || dst->src[5] || ggml_flash_attn_ext_has_bias(dst)) {
         return false;
     }
 
@@ -137,11 +139,12 @@ static bool sparse_fa_applicable(const ggml_tensor * dst, int64_t & n_kv_g_out) 
         return false;
     }
 
-    // single-token decode only; prefill amortises the scan already
-    if (Q->ne[1] != 1) {
+    // decode only (a few drafted tokens and/or parallel streams); prefill amortises the scan already
+    if (Q->ne[1] * Q->ne[3] > SPARSE_FA_MAX_ROWS) {
         return false;
     }
-    if (K->ne[3] != 1 || V->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1) {
+    if (K->ne[3] != Q->ne[3] || V->ne[3] != Q->ne[3] || mask->ne[2] != 1 || mask->ne[3] != Q->ne[3] ||
+        mask->ne[1] < Q->ne[1]) {
         return false;
     }
     if (mask->type != GGML_TYPE_F16 || mask->ne[0] < K->ne[1]) {
@@ -175,6 +178,38 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
     int64_t n_kv_g = 0;
     if (!sparse_fa_enabled() || !sparse_fa_applicable(dst, n_kv_g)) {
         return false;
+    }
+
+    // every query row has its own finite set: run each token of each stream as a single-row node
+    const int64_t n_q      = dst->src[0]->ne[1];
+    const int64_t n_stream = dst->src[0]->ne[3];
+    if (n_q * n_stream > 1) {
+        for (int64_t s = 0; s < n_stream; ++s) {
+            for (int64_t i = 0; i < n_q; ++i) {
+                ggml_tensor Q_r = *dst->src[0];
+                ggml_tensor K_r = *dst->src[1];
+                ggml_tensor V_r = *dst->src[2];
+                ggml_tensor M_r = *dst->src[3];
+                ggml_tensor D_r = *dst;
+
+                Q_r.data = (char *) Q_r.data + s*Q_r.nb[3] + i*Q_r.nb[1];
+                K_r.data = (char *) K_r.data + s*K_r.nb[3];
+                V_r.data = (char *) V_r.data + s*V_r.nb[3];
+                M_r.data = (char *) M_r.data + s*M_r.nb[3] + i*M_r.nb[1];
+                D_r.data = (char *) D_r.data + s*D_r.nb[3] + i*D_r.nb[2]; // dst: [n_embd_v, n_head, n_q, n_stream]
+
+                Q_r.ne[1] = M_r.ne[1] = D_r.ne[2] = 1;
+                Q_r.ne[3] = K_r.ne[3] = V_r.ne[3] = M_r.ne[3] = D_r.ne[3] = 1;
+
+                D_r.src[0] = &Q_r;
+                D_r.src[1] = &K_r;
+                D_r.src[2] = &V_r;
+                D_r.src[3] = &M_r;
+
+                ggml_sycl_flash_attn_ext(ctx, &D_r);
+            }
+        }
+        return true;
     }
 
     ggml_tensor * K    = dst->src[1];

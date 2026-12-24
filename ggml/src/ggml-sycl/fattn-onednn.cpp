@@ -553,7 +553,10 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     // garbage output formerly blamed on the missing sync here was the scale use-after-return
     // fixed above. Keep the conservative wait for multi-GPU, where other devices' streams can
     // race the pool:
-    if (ggml_sycl_info().device_count > 1) {
+    // GGML_SYCL_FA_ASYNC=1 skips it: the wait blocks the host in every attention layer, so with -sm layer the next
+    // ubatch is not submitted to the first device while the second one computes. Pool and queue are per device.
+    static const int fa_async = ggml_sycl_get_env("GGML_SYCL_FA_ASYNC", 0);
+    if (ggml_sycl_info().device_count > 1 && !fa_async) {
         stream->wait_and_throw();
     }
 }
