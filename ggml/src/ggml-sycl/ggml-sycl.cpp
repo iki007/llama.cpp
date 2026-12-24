@@ -110,6 +110,9 @@ int g_ggml_sycl_enable_graph = 0;
 int g_ggml_sycl_enable_dnn = 1;
 int g_ggml_sycl_fa_onednn = 1;
 int g_ggml_sycl_fa_onednn_max_kv = 0;
+int g_ggml_sycl_fa_gqa = 0;
+int g_ggml_sycl_fa_causal = 0;
+int g_ggml_sycl_prefill_fast = 0;
 int g_ggml_sycl_enable_mkl_fa = 1;
 int g_ggml_sycl_fa_dpas = 1;
 int g_ggml_sycl_lightning_indexer = 0;
@@ -452,6 +455,9 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_enable_dnn = ggml_sycl_get_env("GGML_SYCL_ENABLE_DNN", 1);
         g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
         g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
+        g_ggml_sycl_fa_gqa = ggml_sycl_get_env("GGML_SYCL_FA_GQA", 0);
+        g_ggml_sycl_fa_causal = ggml_sycl_get_env("GGML_SYCL_FA_CAUSAL", 0);
+        g_ggml_sycl_prefill_fast = ggml_sycl_get_env("GGML_SYCL_PREFILL_FAST", 0);
         g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
         g_ggml_sycl_fa_dpas = ggml_sycl_get_env("GGML_SYCL_FA_DPAS", 1);
         g_ggml_sycl_lightning_indexer = ggml_sycl_get_env("GGML_SYCL_LIGHTNING_INDEXER", 0);
@@ -594,6 +600,9 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN: %d\n", g_ggml_sycl_fa_onednn);
 #endif
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN_MAX_KV: %d\n", g_ggml_sycl_fa_onednn_max_kv);
+        GGML_LOG_INFO("  GGML_SYCL_FA_GQA: %d\n", g_ggml_sycl_fa_gqa);
+        GGML_LOG_INFO("  GGML_SYCL_FA_CAUSAL: %d\n", g_ggml_sycl_fa_causal);
+        GGML_LOG_INFO("  GGML_SYCL_PREFILL_FAST: %d\n", g_ggml_sycl_prefill_fast);
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_MKL_FA: %d\n", g_ggml_sycl_enable_mkl_fa);
         GGML_LOG_INFO("  GGML_SYCL_FA_DPAS: %d\n", g_ggml_sycl_fa_dpas);
         GGML_LOG_INFO("  GGML_SYCL_LIGHTNING_INDEXER: %d\n", g_ggml_sycl_lightning_indexer);
@@ -2411,6 +2420,10 @@ std::unique_ptr<ggml_sycl_pool> ggml_backend_sycl_context::new_pool_for_device(q
     return std::unique_ptr<ggml_sycl_pool>(new ggml_sycl_pool_leg(qptr, device));
 }
 
+std::unique_ptr<ggml_sycl_pool> ggml_backend_sycl_context::new_pool_leg_for_device(queue_ptr qptr, int device) {
+    return std::unique_ptr<ggml_sycl_pool>(new ggml_sycl_pool_leg(qptr, device));
+}
+
 /// kernels
 typedef void (*ggml_sycl_op_mul_mat_t)(
     ggml_backend_sycl_context & ctx,
@@ -3450,19 +3463,26 @@ inline void ggml_sycl_op_mul_mat_sycl(
     use_fp16 = use_fp16 && ggml_sycl_src1_f16_ok(dst);
     if ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && use_fp16 && ggml_is_contiguous(src0) &&
         row_diff == src0->ne[1] && ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED) {
-        ggml_sycl_pool_alloc<sycl::half> src1_as_f16(ctx.pool());
-        if (src1->type != GGML_TYPE_F16) {
+        // Projections that share an input (q, k, v and the attention gate; ffn gate and up) reuse its f16 copy:
+        // same tensor, same data, same graph run. Kept in the context until a different input is converted.
+        auto & c1 = ctx.src1_f16_cache;
+        const size_t ne_src1_f16 = src1_ncols*ne10;
+        if (src1->type != GGML_TYPE_F16 &&
+            !(g_ggml_sycl_prefill_fast && c1.buf && c1.gen == ctx.graph_gen && c1.t == src1 && c1.data == src1_ddf_i && c1.ne == ne_src1_f16)) {
             scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
                                                  " : converting src1 to fp16");
             const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src1->type, dst);
             GGML_ASSERT(to_fp16_sycl != nullptr);
-            size_t ne = src1_ncols*ne10;
-            src1_as_f16.alloc(ne);
-            to_fp16_sycl(src1_ddf_i, src1_as_f16.get(), ne, stream);
+            if (!c1.buf || c1.buf->actual_size < ne_src1_f16 * sizeof(sycl::half)) {
+                c1.buf.reset();
+                c1.buf = std::make_unique<ggml_sycl_pool_alloc<sycl::half>>(ctx.src1_f16_cache_pool(), ne_src1_f16);
+            }
+            to_fp16_sycl(src1_ddf_i, c1.buf->get(), ne_src1_f16, stream);
+            c1.gen = ctx.graph_gen; c1.t = src1; c1.data = src1_ddf_i; c1.ne = ne_src1_f16;
         }
         const sycl::half *src1_ptr = src1->type == GGML_TYPE_F16
                 ? (const sycl::half *)src1_ddf_i
-                : src1_as_f16.get();
+                : c1.buf->get();
 
         ggml_sycl_pool_alloc<sycl::half> src0_as_f16(ctx.pool());
         if (src0->type != GGML_TYPE_F16) {
@@ -7122,6 +7142,7 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
 }
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+    sycl_ctx->graph_gen++;
     ggml_sycl_conv_window_match conv_window;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -7252,7 +7273,20 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
+        // a GLU whose output is the next node's matmul input: let it write the f16 copy too
+        sycl_ctx->glu_f16_next = false;
+        if (g_ggml_sycl_prefill_fast && node->op == GGML_OP_GLU && node->ne[1] > 64) {
+            for (int j = i + 1; j < cgraph->n_nodes; ++j) {
+                const ggml_tensor * nx = cgraph->nodes[j];
+                if (ggml_sycl_is_view_or_noop(nx) || (nx->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    continue;
+                }
+                sycl_ctx->glu_f16_next = nx->op == GGML_OP_MUL_MAT && nx->src[1] == node;
+                break;
+            }
+        }
         bool ok = ggml_sycl_compute_forward(*sycl_ctx, node);
+        sycl_ctx->glu_f16_next = false;
         if (!ok) {
             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
         }

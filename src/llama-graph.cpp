@@ -101,6 +101,33 @@ static bool can_reuse_attn_mask(
     return res;
 }
 
+// LLAMA_ATTN_IMPLICIT_CAUSAL=1 (off by default): when the non-SWA KQ mask of a prompt ubatch is a plain causal
+// prefix, leave it unbuilt and give the attention an implicit causal offset instead (ggml_flash_attn_ext_set_causal,
+// CPU and SYCL only): no host fill and no upload of an n_kv x n_tokens mask. Returns the offset or -1.
+static int32_t llm_implicit_causal_offset(
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams) {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_ATTN_IMPLICIT_CAUSAL");
+        return e && atoi(e) != 0;
+    }();
+    if (!enabled || !cparams.flash_attn || !cparams.causal_attn || ubatch.n_tokens < 32) {
+        return -1;
+    }
+    if (cparams.fused_kv_rows && cparams.kv_unified && mctx->get_n_kv_rows() > 0) {
+        return -1;
+    }
+    const int32_t off = mctx->get_implicit_causal_offset(ubatch);
+    static bool logged = false;
+    if (off >= 0 && !logged) {
+        logged = true;
+        LLAMA_LOG_WARN("%s: LLAMA_ATTN_IMPLICIT_CAUSAL: first ubatch with an implicit causal mask (offset %d, %u tokens)\n",
+                __func__, off, ubatch.n_tokens);
+    }
+    return off;
+}
+
 // KQ mask over the cell lists of kv_rows, or over the whole cache if kv_rows is not used
 static llm_attn_mask build_attn_inp_attn_mask(
         ggml_context * ctx,
@@ -918,6 +945,12 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
     if (self_k_idxs && self_k_idxs->buffer) {
         res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
       //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+    }
+
+    // the implicit causal offset is baked into the attention nodes: reuse only with the same offset and n_kv
+    res &= llm_implicit_causal_offset(mctx->get_base(), params.ubatch, params.cparams) == causal_off;
+    if (causal_off >= 0) {
+        res &= self_attn_mask.n_kv == mctx->get_base()->get_n_kv();
     }
 
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
@@ -3365,7 +3398,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+             int32_t   causal_off) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3389,6 +3423,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     ggml_tensor * cur;
 
+    GGML_ASSERT(use_flash_attn || causal_off < 0);
     if (use_flash_attn) {
         GGML_ASSERT(!bias || bias_idxs);
 
@@ -3415,7 +3450,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         } else {
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            if (causal_off >= 0) {
+                ggml_flash_attn_ext_set_causal(cur, causal_off);
+            }
         }
+        GGML_ASSERT(causal_off < 0 || !kv_rows);
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
         ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
@@ -4071,8 +4110,12 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
+    // LLAMA_ATTN_IMPLICIT_CAUSAL: the non-SWA layers then have no mask tensor, only the offset
+    const int32_t causal_off = is_swa ? -1 : inp->causal_off;
+    GGML_ASSERT(causal_off < 0 || (kq_mask == nullptr && kv_rows == nullptr && !use_kv_cur && !bias));
+
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), causal_off);
     gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -4328,7 +4371,12 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        inp->causal_off = llm_implicit_causal_offset(mctx_cur->get_base(), ubatch, cparams);
+        if (inp->causal_off >= 0) {
+            inp->self_attn_mask.n_kv = mctx_cur->get_base()->get_n_kv();   // raw and rows stay nullptr
+        } else {
+            inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        }
     }
 
     {

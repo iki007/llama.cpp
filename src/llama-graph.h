@@ -601,6 +601,10 @@ public:
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
 
+    // LLAMA_ATTN_IMPLICIT_CAUSAL: >= 0 when the non-SWA layers use an implicit causal mask with this offset
+    // instead of self_attn_mask (left unbuilt then)
+    int32_t causal_off = -1;
+
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
 
@@ -1392,7 +1396,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+                int32_t   causal_off = -1) const; // >= 0: implicit causal mask (ggml_flash_attn_ext_set_causal)
 
     void build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const;
 

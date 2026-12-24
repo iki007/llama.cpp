@@ -677,12 +677,59 @@ template<typename F>
 static inline void ggml_sycl_op_unary_gated(
         ggml_backend_sycl_context & ctx, ggml_tensor * dst, F func) {
 
+    // GGML_SYCL_PREFILL_FAST: when the next node is a prompt matmul on this output (ctx.glu_f16_next), also write the
+    // f16 copy that matmul would convert, into its input cache (ggml_sycl_op_mul_mat_sycl)
+    auto &       c1       = ctx.src1_f16_cache;
+    sycl::half * f16_copy = nullptr;
+    bool         wrote    = false;
+    if (g_ggml_sycl_prefill_fast && ctx.glu_f16_next && dst->type == GGML_TYPE_F32) {
+        const size_t ne = ggml_nelements(dst);
+        if (!c1.buf || c1.buf->actual_size < ne * sizeof(sycl::half)) {
+            c1.buf.reset();
+            c1.buf = std::make_unique<ggml_sycl_pool_alloc<sycl::half>>(ctx.src1_f16_cache_pool(), ne);
+        }
+        f16_copy = c1.buf->get();
+        c1.t     = nullptr;   // not valid until the kernel below writes it
+    }
+
     dispatch_ggml_sycl_op_fused_glu(ctx, dst,
-        [func](const auto * x_ptr, const auto * g_ptr, auto * dst_ptr, uint64_t k, uint64_t n, uint64_t o0, uint64_t o1, queue_ptr main_stream) {
+        [func, f16_copy, &wrote](const auto * x_ptr, const auto * g_ptr, auto * dst_ptr, uint64_t k, uint64_t n, uint64_t o0, uint64_t o1, queue_ptr main_stream) {
 
             const uint32_t num_blocks = (uint32_t) ceil_div(k, SYCL_GLU_BLOCK_SIZE);
             const sycl::nd_range<1> launch_range(num_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
                                                  sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
+
+            using T = std::remove_cv_t<std::remove_pointer_t<decltype(dst_ptr)>>;
+            if constexpr (std::is_same_v<T, float>) {
+                // 4 values a work-item in 16-byte accesses (the flat kernel below: one, ~310 GB/s on a B70)
+                if (g_ggml_sycl_prefill_fast && o0 == n && o1 == n && k % 4 == 0 &&
+                    (uintptr_t) x_ptr % 16 == 0 && (uintptr_t) g_ptr % 16 == 0 && (uintptr_t) dst_ptr % 16 == 0) {
+                    const uint64_t k4 = k / 4;
+                    main_stream->parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(ceil_div(k4, SYCL_GLU_BLOCK_SIZE) * SYCL_GLU_BLOCK_SIZE),
+                                          sycl::range<1>(SYCL_GLU_BLOCK_SIZE)),
+                        [=](sycl::nd_item<1> it) {
+                            const uint64_t i = it.get_global_id(0);
+                            if (i >= k4) {
+                                return;
+                            }
+                            const sycl::float4 xv = *reinterpret_cast<const sycl::float4 *>(x_ptr + 4 * i);
+                            const sycl::float4 gv = *reinterpret_cast<const sycl::float4 *>(g_ptr + 4 * i);
+                            sycl::float4       r;
+                            r[0] = func(xv[0]) * gv[0];
+                            r[1] = func(xv[1]) * gv[1];
+                            r[2] = func(xv[2]) * gv[2];
+                            r[3] = func(xv[3]) * gv[3];
+                            *reinterpret_cast<sycl::float4 *>(dst_ptr + 4 * i) = r;
+                            if (f16_copy) {
+                                *reinterpret_cast<sycl::half4 *>(f16_copy + 4 * i) =
+                                    r.template convert<sycl::half, sycl::rounding_mode::rte>();
+                            }
+                        });
+                    wrote = f16_copy != nullptr;
+                    return;
+                }
+            }
 
             // o0 == n and o1 == n make the index math the identity, so index flat
             // note: not ggml_is_contiguous - a fused [gate|up] src0 is contiguous with o0 == 2n
@@ -700,6 +747,9 @@ static inline void ggml_sycl_op_unary_gated(
                     });
             }
         });
+    if (wrote) {
+        c1.gen = ctx.graph_gen; c1.t = dst; c1.data = dst->data; c1.ne = ggml_nelements(dst);
+    }
 }
 
 

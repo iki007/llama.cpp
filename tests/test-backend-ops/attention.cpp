@@ -506,6 +506,56 @@ struct test_flash_attn_ext_swa : public test_flash_attn_ext {
     }
 };
 
+// A causal prefix mask over the first kv - pad keys; the last pad keys are masked for every query, as when
+// n_kv is padded past the used cells. With many queries this is the mask a backend may replace with an implicit one.
+struct test_flash_attn_ext_causal_pad : public test_flash_attn_ext {
+    const int64_t pad;
+
+    test_flash_attn_ext_causal_pad(int64_t gqa, int64_t kv, int64_t nb, int64_t pad, ggml_type type_KV)
+        : test_flash_attn_ext(128, 128, 2, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}),
+          pad(pad) {
+        GGML_ASSERT(pad >= 0 && nb + pad <= kv);
+    }
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + "," + VARS_TO_STR1(pad);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> data(ggml_nelements(m), ggml_fp32_to_fp16(-INFINITY));
+        for (int64_t iq = 0; iq < nb; ++iq) {
+            for (int64_t ik = 0; ik <= kv - pad - nb + iq; ++ik) {
+                data[iq*kv + ik] = ggml_fp32_to_fp16(0.0f);
+            }
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+};
+
+// An implicit causal mask (ggml_flash_attn_ext_set_causal): query i sees key j only if j <= i + off. Without a
+// mask tensor, as llama.cpp's LLAMA_ATTN_IMPLICIT_CAUSAL sets it, or on top of a random mask.
+struct test_flash_attn_ext_implicit_causal : public test_flash_attn_ext {
+    const int32_t off;
+
+    test_flash_attn_ext_implicit_causal(int64_t gqa, int64_t kv, int64_t nb, int32_t off, ggml_type type_KV, bool mask = false)
+        : test_flash_attn_ext(128, 128, 2, {gqa, 1}, kv, nb, mask, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}),
+          off(off) {
+        GGML_ASSERT(off >= 0 && off + nb <= kv);
+    }
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + "," + VARS_TO_STR1(off);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext::build_graph(ctx);
+        ggml_flash_attn_ext_set_causal(out, off);
+        return out;
+    }
+};
+
 // With one KV row, attention must return V for every query. Three queries exercise
 // tiled attention on RDNA3, which converts contiguous Q8_0 values to FP16.
 struct test_flash_attn_ext_q8_signed_values : public test_flash_attn_ext {
@@ -1869,6 +1919,43 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(80, 80, 4, {1, 1}, 65, 65, false, false));
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 65, 65, false, false));
 
+    // Implicit causal masks: the offsets llama.cpp gives (0 = first ubatch, kv - nb = cells all used), one in
+    // between, and with a random mask on top (enough visible keys per row that no row is all -inf).
+    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t gqa : {1, 16}) {
+            for (int64_t kv : {256, 1024, 4096}) {
+                for (int64_t nb : {1, 7, 32, 64, 512}) {
+                    if (nb > kv) {
+                        continue;
+                    }
+                    for (int64_t off : {(int64_t) 0, (kv - nb)/2, kv - nb}) {
+                        test_cases.emplace_back(new test_flash_attn_ext_implicit_causal(gqa, kv, nb, (int32_t) off, t));
+                    }
+                    if (kv - nb >= 128) {
+                        test_cases.emplace_back(new test_flash_attn_ext_implicit_causal(gqa, kv, nb, (int32_t) (kv - nb), t, true));
+                    }
+                }
+            }
+        }
+    }
+
+    // Causal prefix masks with many queries (an implicit causal mask may replace them), and a window that must not.
+    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t gqa : {1, 16}) {
+            for (int64_t kv : {256, 1024, 4096}) {
+                for (int64_t nb : {32, 64, 512}) {
+                    for (int64_t pad : {0, 64, 256}) {
+                        if (nb + pad <= kv) {
+                            test_cases.emplace_back(new test_flash_attn_ext_causal_pad(gqa, kv, nb, pad, t));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_swa(2, 16, 4096, 512, 2048));
+    test_cases.emplace_back(new test_flash_attn_ext_swa(2, 16, 4096, 512, 2048, 129));
+
     // Sliding windows without the sparse hint: circular cache slots, empty splits, and partial blocks.
     for (int64_t gqa : {1, 6}) {
         for (int64_t nb : {1, 4}) {
@@ -2206,6 +2293,18 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_swa(8, 6, kv, nb,  kv));
         }
     }
+
+    // TEMP-MUSE depth probe: Muse Glimmer full-attention layer (2 KV heads x 16, 2048 queries, q8 KV) at depth,
+    // with the explicit causal mask, with no mask, and packed (the 16 heads as 16x more rows on 1 head each).
+    for (int64_t kv : {131072, 262144, 524288, 1048576}) {
+        test_cases.emplace_back(new test_flash_attn_ext_causal_pad(16, kv, 2048, 0, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 2048, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, kv, 32768, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
+    }
+    // TEMP-MUSE sliding-window layer (4096-cell SWA cache, window 2048, 2048 queries), with and without ring rotation
+    test_cases.emplace_back(new test_flash_attn_ext_swa(2, 16, 4096, 2048, 2048));
+    test_cases.emplace_back(new test_flash_attn_ext_swa(2, 16, 4096, 2048, 2048, 1234));
+    test_cases.emplace_back(new test_flash_attn_ext_causal_pad(16, 4096, 2048, 0, GGML_TYPE_F16));
 
     // Sparse flash attention (n_kv_max hint) decode across KV depths.
     // Shapes: 576/512 DeepSeek MLA, 512/512 DeepSeek-V4/GLM-5.2, 256/256 gqa12 Qwen QSA.

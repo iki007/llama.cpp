@@ -9024,6 +9024,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
     int ith = params->ith;
 
+    const int32_t causal = ggml_flash_attn_ext_get_causal(dst);
+
     for (int ir = ir0; ir < ir1; ++ir) {
         // q indices
         const int iq3 = ir/(neq2*neq1);
@@ -9065,7 +9067,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
 
-        for (int64_t ic = ic_start; ic < ic_end; ++ic) {
+        // implicit causal mask (ggml_flash_attn_ext_set_causal): keys past iq1 + causal are skipped
+        const int64_t ic_last = causal >= 0 ? std::min<int64_t>(ic_end, (int64_t) iq1 + causal + 1) : ic_end;
+
+        for (int64_t ic = ic_start; ic < ic_last; ++ic) {
             float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (bias_row) {
                 GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
@@ -9690,7 +9695,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                                (q->type == GGML_TYPE_F32 &&
                                 k_can_to_float &&
                                 v_can_to_float &&
-                                neq1 >= Q_TILE_SZ);
+                                neq1 >= Q_TILE_SZ) &&
+                               ggml_flash_attn_ext_get_causal(dst) < 0; // the tiled path has no implicit causal mask
 #if defined(GGML_SIMD) && !defined(__x86_64__) && !defined(_M_X64)
 #if defined(__ARM_FEATURE_SVE)
         const int64_t f32_epr = svcntw();

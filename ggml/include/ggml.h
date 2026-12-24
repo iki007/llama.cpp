@@ -2330,6 +2330,16 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // Implicit causal mask: query row i of every q slice sees key j only if j <= i + offset, on top of the
+    // mask (which may then be NULL). -1 disables it. Only the CPU and SYCL backends honour it: set it only
+    // where the graph runs on those. Not with kv_rows.
+    GGML_API void ggml_flash_attn_ext_set_causal(
+            struct ggml_tensor * a,
+            int32_t              offset);
+
+    GGML_API int32_t ggml_flash_attn_ext_get_causal(
+            const struct ggml_tensor * a);
+
     GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);

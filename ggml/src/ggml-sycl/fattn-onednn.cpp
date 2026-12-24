@@ -3,13 +3,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <optional>
 #include <unordered_map>
 #include <vector>
 
 #include "fattn-onednn.hpp"
+#include "fattn.hpp"
 #include "fattn-tile.hpp"
+#include "fattn-esimd.hpp"
 #include "convert.hpp"
 
 // set minimum query length to treat as prefill (32)
@@ -171,7 +174,7 @@ static void permute_sdpa_out_sycl(const sycl::half * out, float * dst,
 // The Add node is only present with a mask.
 // Mirrors the hardware-verified scratch/onednn_sdpa_probe.cpp build_gqa (partitions=1, sdp_primitive_kernel_t).
 static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int seq, int d, bool has_mask,
-                                 const std::array<int64_t, 5> & k_str, const std::array<int64_t, 5> & v_str) try {
+                                 const std::array<int64_t, 5> & k_str, const std::array<int64_t, 5> & v_str, bool causal = false) try {
     using ltype = logical_tensor::layout_type;
     using dt    = logical_tensor::data_type;
     using ldims = logical_tensor::dims;
@@ -199,7 +202,29 @@ static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int 
     logical_tensor    mask;
     logical_tensor    smax_in = scaled;
     std::optional<op> madd;
-    if (has_mask) {
+    std::vector<op>   cops;
+    if (has_mask && causal) {
+        using ptype = logical_tensor::property_type;
+        auto irow = logical_tensor(id++, dt::s32, s_sz, ltype::strided);
+        op   grow(id++, op::kind::GenIndex, "gen_row");
+        grow.set_attr<int64_t>(op::attr::axis, -2); grow.add_inputs({scaled}); grow.add_outputs({irow});
+        auto kvl  = logical_tensor(id++, dt::s32, 0, ltype::strided, ptype::host_scalar);
+        auto addo = logical_tensor(id++, dt::s32, s_sz, ltype::strided);
+        op   add(id++, op::kind::Add, "mask_add"); add.add_inputs({irow, kvl}); add.add_outputs({addo});
+        auto ql   = logical_tensor(id++, dt::s32, 0, ltype::strided, ptype::host_scalar);
+        auto subo = logical_tensor(id++, dt::s32, s_sz, ltype::strided);
+        op   sub(id++, op::kind::Subtract, "mask_sub"); sub.add_inputs({addo, ql}); sub.add_outputs({subo});
+        auto icol = logical_tensor(id++, dt::s32, s_sz, ltype::strided);
+        op   gcol(id++, op::kind::GenIndex, "gen_col");
+        gcol.set_attr<int64_t>(op::attr::axis, -1); gcol.add_inputs({scaled}); gcol.add_outputs({icol});
+        auto ge   = logical_tensor(id++, dt::boolean, s_sz, ltype::strided);
+        op   cmp(id++, op::kind::GreaterEqual, "mask_ge"); cmp.add_inputs({subo, icol}); cmp.add_outputs({ge});
+        auto ninf = logical_tensor(id++, fi, 0, ltype::strided, ptype::host_scalar);
+        smax_in   = logical_tensor(id++, fi, s_sz, ltype::strided);
+        op   sel(id++, op::kind::Select, "mask_select"); sel.add_inputs({ge, scaled, ninf}); sel.add_outputs({smax_in});
+        cops = {grow, add, sub, gcol, cmp, sel};
+        E.causal = true; E.id_kvlen = kvl.get_id(); E.id_qlen = ql.get_id(); E.id_ninf = ninf.get_id();
+    } else if (has_mask) {
         mask    = logical_tensor(id++, t,  msk,  ltype::strided);
         smax_in = logical_tensor(id++, fi, s_sz, ltype::strided);
         madd.emplace(id++, op::kind::Add, "mask_add");
@@ -225,6 +250,9 @@ static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int 
     if (madd) {
         g.add_op(*madd);
     }
+    for (auto & o : cops) {
+        g.add_op(o);
+    }
     g.add_op(smax); g.add_op(bmm2);
     g.finalize();
 
@@ -240,7 +268,7 @@ static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int 
     E.id_q     = query.get_id(); E.id_k = key.get_id(); E.id_v = value.get_id();
     E.id_scale = scale.get_id();
     E.id_mask  = has_mask ? mask.get_id() : 0;
-    E.has_mask = has_mask;
+    E.has_mask = has_mask && !causal;
     E.ok       = true;
     return E;
 }
@@ -248,7 +276,76 @@ catch (const std::exception & e) {
     // compile() can reject a stride set the partitioner never inspects; memoise the failure so the
     // fallback costs one build rather than one per call.
     GGML_LOG_WARN("%s: oneDNN SDPA partition build failed (%s); falling back to TILE kernel\n", __func__, e.what());
+    if (getenv("GGML_SYCL_FA_ONEDNN_STRICT")) {   // test-only: stop here instead of running TILE
+        GGML_ABORT("GGML_SYCL_FA_ONEDNN_STRICT: oneDNN SDPA partition build failed");
+    }
     return {};
+}
+
+extern int g_ggml_sycl_enable_graph;
+
+// GGML_SYCL_FA_CAUSAL: oneDNN's SDPA reads the f16 mask once per query head (32 times here), which costs ~40 % of a
+// long prompt batch's attention and ~4x at n_kv = k * 31744 or k * 33792 (B70, oneDNN 2026.1, cache aliasing). Its
+// implicit bottom-right causal mask reads none. Use it when the mask is exactly that: every value 0 or -inf, and row i
+// a run of zeros of length c0 + i followed by -inf (one sequence, no holes). Returns the key count to attend over,
+// c0 + q - 1, or -1. One scan and one small read-back per mask and graph run; sliding-window masks fail and keep the
+// tensor. Never while SYCL graphs may be recording (the read-back waits on the queue).
+static int64_t onednn_causal_kv_len(ggml_backend_sycl_context & ctx, const ggml_tensor * mask, int64_t q, int64_t seq) {
+    if (!g_ggml_sycl_fa_causal || g_ggml_sycl_enable_graph || !mask || mask->type != GGML_TYPE_F16 ||
+        mask->ne[2] != 1 || mask->ne[3] != 1 || mask->ne[0] < seq || mask->ne[1] < q || q > INT32_MAX || seq > INT32_MAX) {
+        return -1;
+    }
+    for (const auto & e : ctx.causal_mask_cache) {
+        if (e.gen == ctx.graph_gen && e.data == mask->data && e.q == q && e.seq == seq) {
+            return e.kv_len;
+        }
+    }
+    dpct::queue_ptr stream = ctx.stream();
+    ggml_sycl_pool_alloc<int32_t> rows(ctx.pool(), (size_t) 2 * q);
+    int32_t *       rp    = rows.get();
+    const char *    base  = (const char *) mask->data;
+    const size_t    nb1   = mask->nb[1];
+    const int       n     = (int) seq;
+    constexpr int   WG    = 256;
+    stream->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) q * WG), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) {
+        const int        i   = (int) it.get_group(0);
+        const uint16_t * row = (const uint16_t *) (base + (size_t) i * nb1);
+        int  zeros = 0, first_inf = n;
+        bool bad   = false;
+        for (int j = (int) it.get_local_id(0); j < n; j += WG) {
+            const uint16_t v = row[j];
+            if ((v & 0x7FFF) == 0) {
+                zeros++;
+            } else if (v == 0xFC00) {
+                first_inf = sycl::min(first_inf, j);
+            } else {
+                bad = true;
+            }
+        }
+        zeros     = sycl::reduce_over_group(it.get_group(), zeros, sycl::plus<int>());
+        first_inf = sycl::reduce_over_group(it.get_group(), first_inf, sycl::minimum<int>());
+        bad       = sycl::any_of_group(it.get_group(), bad);
+        if (it.get_local_id(0) == 0) {
+            rp[2 * i]     = zeros;
+            rp[2 * i + 1] = bad ? -1 : first_inf;
+        }
+    });
+    std::vector<int32_t> h((size_t) 2 * q);
+    stream->memcpy(h.data(), rp, h.size() * sizeof(int32_t)).wait();
+
+    int64_t kv_len = -1;
+    const int64_t c0 = h[0];
+    bool ok = c0 >= 1 && c0 + q - 1 <= seq;
+    for (int64_t i = 0; ok && i < q; ++i) {
+        ok = h[2 * i + 1] >= 0 && h[2 * i] == c0 + i && h[2 * i + 1] == h[2 * i];   // zeros form the prefix, the rest -inf
+    }
+    if (ok) {
+        kv_len = c0 + q - 1;
+    }
+    auto & c = ctx.causal_mask_cache[ctx.causal_mask_next];
+    ctx.causal_mask_next ^= 1;
+    c.gen = ctx.graph_gen; c.data = mask->data; c.q = q; c.seq = seq; c.kv_len = kv_len;
+    return kv_len;
 }
 
 void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tensor * dst) try {
@@ -389,20 +486,41 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
 
     // compile once per (shape, mask presence, KV strides) in this device's context, reuse across layers/calls.
     // Stride 2 always repeats stride 1 and stride 4 is always 1, so the key covers every entry that can differ.
-    const bool has_mask = mask != nullptr;
+    const bool    has_mask = mask != nullptr;
+    // an implicit causal offset (ggml_flash_attn_ext_set_causal) reaches here only without a mask, see fattn.cpp
+    const int32_t implicit = ggml_flash_attn_ext_get_causal(dst);
+    GGML_ASSERT(implicit < 0 || (!has_mask && implicit + q <= seq));
+    const int64_t kv_len   = implicit >= 0 ? implicit + q : has_mask ? onednn_causal_kv_len(ctx, mask, q, seq) : -1;
+    const bool    causal   = kv_len > 0;
+    const int64_t seq_used = causal ? kv_len : seq;   // the keys past kv_len are all masked: leave them out
+
+    // GGML_SYCL_FA_ESIMD: own Xe2 kernel for head size 128 with 16 query heads per KV head (fattn-esimd.cpp); it reads the
+    // f16 K/V staged above and applies the causal limit itself. Other masks (sliding window, holes) stay on oneDNN.
+    if (ggml_sycl_fa_esimd_mode() && mb == 1 && d == 128 && Q->type == GGML_TYPE_F32 && Q->nb[0] == sizeof(float) &&
+        ggml_is_contiguous(dst) && (!has_mask || causal) && k_str[3] == v_str[3] && k_str[4] == 1 && v_str[4] == 1) {
+        const int off = implicit >= 0 ? implicit : causal ? (int) (kv_len - q) : -1;
+        if (ggml_sycl_fa_esimd_run(stream, (const float *) Q->data, (int64_t) (Q->nb[1] / sizeof(float)), (int64_t) (Q->nb[2] / sizeof(float)),
+                                   K_ptr, V_ptr, k_str[3], k_str[1], v_str[1], (float *) dst->data,
+                                   (int) q, (int) seq, (int) Hkv, (int) H, off, kq_scale)) {
+            if (ggml_sycl_info().device_count > 1) {
+                stream->wait_and_throw();
+            }
+            return;
+        }
+    }
     char keyb[256];
     snprintf(keyb, sizeof(keyb), "%lld:%lld:%lld:%lld:%lld:%d:%lld:%lld:%lld:%lld:%lld:%lld",
-             (long long) H, (long long) Hkv, (long long) q, (long long) seq, (long long) d, (int) has_mask,
+             (long long) H, (long long) Hkv, (long long) q, (long long) seq_used, (long long) d, (int) has_mask + 2 * (int) causal,
              (long long) k_str[0], (long long) k_str[1], (long long) k_str[3],
              (long long) v_str[0], (long long) v_str[1], (long long) v_str[3]);
     auto it = ctx.sdpa_partitions.find(keyb);
     if (it == ctx.sdpa_partitions.end()) {
-        it = ctx.sdpa_partitions.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq, (int) d, has_mask, k_str, v_str)).first;
+        it = ctx.sdpa_partitions.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq_used, (int) d, has_mask || causal, k_str, v_str, causal)).first;
     }
     sdpa_partition & E = it->second;
     if (!E.ok) {
         // oneDNN can decline a shape or a stride set that _supported() never sees; build_sdpa warns per key.
-        ggml_sycl_flash_attn_ext_tile(ctx, dst);
+        ggml_sycl_flash_attn_ext_causal_mask(ctx, dst, true);   // TILE, with the implicit causal mask if set
         return;
     }
 
@@ -416,8 +534,15 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     };
     std::vector<tensor> ti;
     ti.reserve(E.ins.size());
+    int32_t kvlen_h = (int32_t) seq_used, qlen_h = (int32_t) q;
+    float   ninf_h  = -std::numeric_limits<float>::infinity();
     for (auto & lt : E.ins) {
-        ti.emplace_back(lt, eng, id2ptr(lt.get_id()));
+        const size_t r = lt.get_id();
+        if (E.causal && (r == E.id_kvlen || r == E.id_qlen || r == E.id_ninf)) {
+            ti.push_back(tensor::make_scalar_tensor(lt, r == E.id_kvlen ? (void *) &kvlen_h : r == E.id_qlen ? (void *) &qlen_h : (void *) &ninf_h));
+            continue;
+        }
+        ti.emplace_back(lt, eng, id2ptr(r));
     }
     tensor to(E.out, eng, outf_ptr);
     E.cp.execute(strm, ti, {to});
@@ -437,7 +562,10 @@ catch (const std::exception & e) {
     if (!g_ggml_sycl_fa_onednn_failed[ctx.device].exchange(true)) {
         GGML_LOG_WARN("%s: oneDNN SDPA failed (%s); falling back to TILE kernel\n", __func__, e.what());
     }
-    ggml_sycl_flash_attn_ext_tile(ctx, dst);
+    if (getenv("GGML_SYCL_FA_ONEDNN_STRICT")) {   // test-only: stop here instead of running TILE
+        GGML_ABORT("GGML_SYCL_FA_ONEDNN_STRICT: oneDNN SDPA failed: %s", e.what());
+    }
+    ggml_sycl_flash_attn_ext_causal_mask(ctx, dst, true);   // TILE, with the implicit causal mask if set
 }
 
 #endif // GGML_SYCL_DNNL

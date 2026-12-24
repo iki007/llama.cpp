@@ -21,6 +21,7 @@
 #include "fattn-onednn.hpp"
 #include "fattn-sparse.hpp"
 #include "fattn-dpas.hpp"
+#include "fattn-gqa.hpp"
 
 #define FATTN_VEC_CASE(D, type_K, type_V)                                                                        \
     {                                                                                                            \
@@ -37,6 +38,8 @@
     FATTN_VEC_CASE(128, type_K, type_V)       \
     FATTN_VEC_CASE(256, type_K, type_V)       \
     FATTN_VEC_CASE(512, type_K, type_V)       \
+
+extern int g_ggml_sycl_enable_graph;
 
 static void ggml_sycl_flash_attn_ext_vec(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     ggml_tensor * Q = dst->src[0];
@@ -337,8 +340,29 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         V->ne[2] = n_heads;
     }
 
+    // implicit causal mask (ggml_flash_attn_ext_set_causal): oneDNN takes it as its own causal mode, every
+    // other path gets the mask built on the device
+    if (ggml_flash_attn_ext_get_causal(dst) >= 0) {
+        const ggml_tensor * Qc = dst->src[0];
+        const int64_t       nq = Qc->ne[1];
+        if (dst->src[3] == nullptr && dst->src[5] == nullptr && Qc->ne[3] == 1 && nq >= 32 &&
+            ggml_flash_attn_ext_get_causal(dst) + nq <= dst->src[1]->ne[1] && !g_ggml_sycl_enable_graph &&
+            !ggml_sycl_flash_attn_ext_onednn_failed(ctx.device) && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
+            ggml_sycl_flash_attn_ext_onednn(ctx, dst);
+        } else {
+            ggml_sycl_flash_attn_ext_causal_mask(ctx, dst, false);
+        }
+        return;
+    }
+
     // sparse nodes are gathered down to n_kv_max rows and re-dispatched here
     if (ggml_sycl_flash_attn_ext_sparse(ctx, dst)) {
+        return;
+    }
+
+    // GGML_SYCL_FA_GQA=N: XMX GQA prompt attention for the shapes it takes (fattn-gqa.cpp)
+    if (dst->src[5] == nullptr && ggml_sycl_flash_attn_ext_gqa_supported(ctx.device, dst)) {
+        ggml_sycl_flash_attn_ext_gqa(ctx, dst);
         return;
     }
 
@@ -524,4 +548,59 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
 size_t ggml_sycl_flash_attn_ext_get_alloc_size(const ggml_tensor * dst) {
     const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(dst);
     return (size_t) (extra.end - (uintptr_t) dst->data);
+}
+
+void ggml_sycl_flash_attn_ext_causal_mask(ggml_backend_sycl_context & ctx, ggml_tensor * dst, bool tile_only) {
+    const int32_t off = ggml_flash_attn_ext_get_causal(dst);
+    if (off < 0) {
+        if (tile_only) {
+            ggml_sycl_flash_attn_ext_tile(ctx, dst);
+        } else {
+            ggml_sycl_flash_attn_ext(ctx, dst);
+        }
+        return;
+    }
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    ggml_tensor *       mask = dst->src[3];
+    GGML_ASSERT(dst->src[5] == nullptr);
+    GGML_ASSERT(!mask || (mask->type == GGML_TYPE_F16 && mask->ne[2] == 1 && ggml_is_contiguous(mask)));
+
+    const int64_t n_kv = K->ne[1], nq = Q->ne[1], ns = Q->ne[3];
+    const int64_t m_ne1 = mask ? mask->ne[1] : nq, m_ne3 = mask ? mask->ne[3] : 1;
+    ggml_sycl_pool_alloc<sycl::half> buf(ctx.pool(), (size_t) (n_kv * nq * ns));
+    sycl::half *       out = buf.get();
+    const sycl::half * in  = mask ? (const sycl::half *) mask->data : nullptr;
+    const int64_t      n   = n_kv * nq * ns;
+    ctx.stream()->parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        const int64_t idx = id[0];
+        const int64_t j   = idx % n_kv;
+        const int64_t i   = (idx / n_kv) % nq;
+        const int64_t s   = idx / (n_kv * nq);
+        sycl::half    v   = in ? in[((s % m_ne3) * m_ne1 + i) * n_kv + j] : sycl::half(0.0f);
+        if (j > i + off) {
+            v = sycl::half(-std::numeric_limits<float>::infinity());
+        }
+        out[idx] = v;
+    });
+
+    ggml_tensor m = {};
+    m.type   = GGML_TYPE_F16;
+    m.buffer = mask ? mask->buffer : Q->buffer;
+    m.ne[0] = n_kv; m.ne[1] = nq; m.ne[2] = 1; m.ne[3] = ns;
+    m.nb[0] = sizeof(sycl::half);
+    m.nb[1] = m.nb[0] * n_kv; m.nb[2] = m.nb[1] * nq; m.nb[3] = m.nb[2];
+    m.data  = out;
+    snprintf(m.name, sizeof(m.name), "fa_causal_mask");
+
+    // the offset is cleared for the call, so the kernels below see an ordinary masked op
+    dst->src[3] = &m;
+    ggml_set_op_params_i32(dst, 5, 0);
+    if (tile_only) {
+        ggml_sycl_flash_attn_ext_tile(ctx, dst);
+    } else {
+        ggml_sycl_flash_attn_ext(ctx, dst);
+    }
+    ggml_set_op_params_i32(dst, 5, off + 1);
+    dst->src[3] = mask;
 }

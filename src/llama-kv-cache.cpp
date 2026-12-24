@@ -2127,6 +2127,44 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
     }
 }
 
+// The KQ mask of a causal ubatch is "row i sees cell j iff j <= p0 + i" when the ubatch is one sequence s at the
+// positions p0, p0 + 1, ... and cells 0 .. p0 + n_tokens - 1 hold s at positions 0, 1, ... in order: every other
+// cell is empty, of another sequence, or of s past the last position, so the causal rule masks it.
+// Returns p0 then, else -1. Plain causal attention only: no SWA, ALiBi or 2D positions.
+int32_t llama_kv_cache::get_implicit_causal_offset(const llama_ubatch & ubatch, uint32_t n_kv) const {
+    if (swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi || ubatch.n_tokens == 0 || ubatch.is_pos_2d()) {
+        return -1;
+    }
+
+    const llama_seq_id s  = ubatch.seq_id[0][0];
+    const llama_pos    p0 = ubatch.pos[0];
+    if (s < 0 || (size_t) s >= seq_to_stream.size() || p0 < 0) {
+        return -1;
+    }
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != s || ubatch.pos[i] != p0 + (llama_pos) i) {
+            return -1;
+        }
+    }
+
+    const int64_t n_used = (int64_t) p0 + ubatch.n_tokens;
+    if (n_used > (int64_t) n_kv) {
+        return -1;
+    }
+
+    const auto & cells = v_cells[seq_to_stream[s]];
+    if (n_used > (int64_t) cells.size()) {
+        return -1;
+    }
+    for (uint32_t j = 0; j < (uint32_t) n_used; ++j) {
+        if (cells.is_empty(j) || !cells.seq_has(j, s) || cells.pos_get(j) != (llama_pos) j) {
+            return -1;
+        }
+    }
+
+    return p0;
+}
+
 void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     const int64_t n_tokens = ubatch->n_tokens;
 
@@ -3348,6 +3386,10 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
 
 uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
+}
+
+int32_t llama_kv_cache_context::get_implicit_causal_offset(const llama_ubatch & ubatch) const {
+    return kv->get_implicit_causal_offset(ubatch, n_kv);
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {

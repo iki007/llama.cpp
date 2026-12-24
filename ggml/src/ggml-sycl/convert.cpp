@@ -691,6 +691,29 @@ static void convert_unary_nc_sycl(const void * __restrict__ vx, dst_t * __restri
 
 template <typename src_t, typename dst_t>
 static void convert_unary_sycl(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr queue) {
+    if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, sycl::half>) {
+        // prompt activations before an f16 GEMM: 8 values a work-item in 32- and 16-byte accesses (the scalar
+        // path below reaches ~360 GB/s on a B70)
+        if (g_ggml_sycl_prefill_fast && k >= 8 && (uintptr_t) vx % 32 == 0 && (uintptr_t) y % 16 == 0) {
+            dpct::has_capability_or_fail(queue->get_device(), { sycl::aspect::fp16 });
+            const int64_t n8 = k / 8;
+            const float * x  = static_cast<const float *>(vx);
+            constexpr int WG = 256;
+            queue->parallel_for(sycl::nd_range<1>(sycl::range<1>(ceil_div(n8, WG) * WG), sycl::range<1>(WG)),
+                                [=](sycl::nd_item<1> it) {
+                                    const int64_t i = it.get_global_id(0);
+                                    if (i < n8) {
+                                        const sycl::vec<float, 8> v = *reinterpret_cast<const sycl::vec<float, 8> *>(x + 8 * i);
+                                        *reinterpret_cast<sycl::vec<sycl::half, 8> *>(y + 8 * i) =
+                                            v.template convert<sycl::half, sycl::rounding_mode::rte>();
+                                    }
+                                });
+            if (k % 8) {
+                convert_unary_nc_sycl<src_t>(x + 8 * n8, y + 8 * n8, k % 8, 1, 1, 1, k % 8, k % 8, k % 8, queue);
+            }
+            return;
+        }
+    }
     convert_unary_nc_sycl<src_t>(vx, y, k, 1, 1, 1, k, k, k, queue);
 }
 

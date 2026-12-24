@@ -164,6 +164,9 @@ extern int g_ggml_sycl_enable_flash_attention;
 extern int g_ggml_sycl_dev2dev_memcpy;
 extern int g_ggml_sycl_fa_onednn;
 extern int g_ggml_sycl_fa_onednn_max_kv;
+extern int g_ggml_sycl_fa_gqa;
+extern int g_ggml_sycl_fa_causal;
+extern int g_ggml_sycl_prefill_fast;   // GGML_SYCL_PREFILL_FAST: vector f32->f16 casts, shared f16 copies of matmul inputs
 extern int g_ggml_sycl_enable_mkl_fa;
 extern int g_ggml_sycl_fa_dpas;
 extern int g_ggml_sycl_lightning_indexer;
@@ -527,6 +530,8 @@ struct sdpa_partition {
     dnnl::graph::logical_tensor              out;
     size_t id_q = 0, id_k = 0, id_v = 0, id_scale = 0, id_mask = 0;
     bool   has_mask = false;
+    bool   causal = false;   // implicit bottom-right causal mask instead of the mask tensor
+    size_t id_kvlen = 0, id_qlen = 0, id_ninf = 0;
     bool   ok = false;
 };
 #endif
@@ -601,17 +606,52 @@ struct ggml_backend_sycl_context {
     }
 
     std::unordered_map<std::string, sdpa_partition> sdpa_partitions;
+
+    // GGML_SYCL_FA_CAUSAL: which masks were found to be a plain causal prefix in this graph run (see fattn-onednn.cpp).
+    // Two entries: a model with sliding-window layers alternates between its SWA mask and its full mask.
+    struct causal_mask_entry {
+        uint64_t     gen  = 0;
+        const void * data = nullptr;
+        int64_t      q = 0, seq = 0, kv_len = -1;
+    };
+    causal_mask_entry causal_mask_cache[2];
+    int               causal_mask_next = 0;
 #endif
+    uint64_t graph_gen = 0;   // counts graph runs: a mask's contents can change between runs, not within one
 
     // pool
     std::unique_ptr<ggml_sycl_pool> pools[GGML_SYCL_MAX_DEVICES];
 
     std::unique_ptr<ggml_sycl_pool> host_pools[GGML_SYCL_MAX_DEVICES];
 
+    // the last prompt-matmul input converted to f16 (ggml_sycl_op_mul_mat_sycl); declared after the pools so it is
+    // destroyed (and returns its buffer) before them
+    struct {
+        uint64_t            gen  = 0;
+        const ggml_tensor * t    = nullptr;
+        const void *        data = nullptr;
+        size_t              ne   = 0;
+        // the buffer outlives the op that fills it, so it comes from its own legacy pool: the VMM pool frees only in
+        // reverse order, and a cached buffer on top of it breaks that for callers such as mul_mat_id (declared first,
+        // so it is destroyed after buf)
+        std::unique_ptr<ggml_sycl_pool> pool;
+        std::unique_ptr<ggml_sycl_pool_alloc<sycl::half>> buf;
+    } src1_f16_cache;
+    bool glu_f16_next = false;   // the GLU being run feeds the next node, a prompt matmul (graph_compute_impl)
+
     std::vector<mmid_row_mapping> mmid_row_mapping_host;
     std::vector<ggml_sycl_grouped_gemm_tile> mmid_tile_schedule_host;
 
     static std::unique_ptr<ggml_sycl_pool> new_pool_for_device(queue_ptr qptr, int device);
+
+    static std::unique_ptr<ggml_sycl_pool> new_pool_leg_for_device(queue_ptr qptr, int device);
+
+    ggml_sycl_pool & src1_f16_cache_pool() {
+        if (src1_f16_cache.pool == nullptr) {
+            src1_f16_cache.pool = new_pool_leg_for_device(stream(device, 0), device);
+        }
+        return *src1_f16_cache.pool;
+    }
 
     static std::unique_ptr<ggml_sycl_pool> new_pool_for_host(queue_ptr qptr, int device);
 

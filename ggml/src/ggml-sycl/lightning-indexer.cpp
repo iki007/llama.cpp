@@ -565,7 +565,10 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
     const bool small_shape = n_head > 0 && n_batch > 0 && n_stream > 0 && n_kv > 0 && nem3 > 0 &&
                              n_head <= max_index && n_batch <= max_index && n_stream <= max_index &&
                              n_kv <= max_index && nem3 <= max_index;
-    if (g_ggml_sycl_lightning_indexer && aligned && small_shape) {
+    // GGML_SYCL_LIGHTNING_INDEXER: 1 = fast kernels for every batch; 2 = only for prompt batches (n_batch >= 8, the XMX
+    // range): on a B70 the fast single-token path is slower than the f32 kernel in decode (Mistral 5 Nano, 32K deep)
+    const bool use_fast = g_ggml_sycl_lightning_indexer == 1 || (g_ggml_sycl_lightning_indexer == 2 && n_batch >= 8);
+    if (use_fast && aligned && small_shape) {
         const int type_bit = k->type == GGML_TYPE_F32  ? GGML_SYCL_LIGHTNING_INDEXER_XMX_F32 :
                              k->type == GGML_TYPE_F16  ? GGML_SYCL_LIGHTNING_INDEXER_XMX_F16 :
                              k->type == GGML_TYPE_BF16 ? GGML_SYCL_LIGHTNING_INDEXER_XMX_BF16 : 0;

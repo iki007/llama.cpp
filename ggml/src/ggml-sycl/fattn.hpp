@@ -42,4 +42,8 @@ size_t ggml_sycl_flash_attn_ext_get_alloc_size(const ggml_tensor * dst);
 
 void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
+// runs dst with its implicit causal mask (ggml_flash_attn_ext_set_causal) built on the device as an f16 mask,
+// through the TILE kernel (tile_only) or the normal kernel choice; without the causal offset: plain TILE / dispatch
+void ggml_sycl_flash_attn_ext_causal_mask(ggml_backend_sycl_context & ctx, ggml_tensor * dst, bool tile_only);
+
 #endif // GGML_SYCL_FATTN_HPP
