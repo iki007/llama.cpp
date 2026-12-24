@@ -4335,6 +4335,44 @@ static void k_compute_batched_ptrs(const sycl::half * src0_as_f16, const sycl::h
     ptrs_dst[0 * ne23 + i12 + i13 * ne12] = dst_bytes + i12 * nbd2 + i13 * nbd3;
 }
 
+#if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
+static bool can_use_bf16_batched_gemm(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    return src0->type == GGML_TYPE_BF16 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
+           dst->type == GGML_TYPE_F32 && src1->ne[2] * src1->ne[3] > 1 && src0->ne[3] == src1->ne[3] &&
+           ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+           g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device());
+}
+
+// All batches in one oneDNN matmul: one call per batch shifts the src0 base pointer, and oneDNN returns wrong
+// results for some shapes when that pointer is only 2-byte aligned (see DnnlGemmWrapper::gemm).
+static void ggml_sycl_mul_mat_batched_bf16(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                           const ggml_tensor * src1, ggml_tensor * dst) try {
+    using bf16_t = sycl::ext::oneapi::bfloat16;
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    queue_ptr queue = ctx.stream();
+
+    const void *                  src1_bf16 = src1->data;
+    ggml_sycl_pool_alloc<bf16_t>  src1_bf16_alloc(ctx.pool());
+    if (src1->type != GGML_TYPE_BF16) {
+        const to_bf16_sycl_t to_bf16_sycl = ggml_get_to_bf16_sycl(src1->type, dst);
+        GGML_ASSERT(to_bf16_sycl != nullptr);
+        src1_bf16_alloc.alloc(ggml_nelements(src1));
+        to_bf16_sycl(static_cast<const float *>(src1->data), src1_bf16_alloc.get(), ggml_nelements(src1), queue);
+        src1_bf16 = src1_bf16_alloc.get();
+    }
+
+    DnnlGemmWrapper::gemm(ctx, ne01, ne11, ne00,
+                          src0->data, DnnlGemmWrapper::to_dt<bf16_t>(), 1, ne00, ne00 * ne01,
+                          src1_bf16, DnnlGemmWrapper::to_dt<bf16_t>(), 1, ne10, ne10 * ne11,
+                          dst->data, DnnlGemmWrapper::to_dt<float>(), queue, ne02 * ne03, ne12 * ne13);
+} catch (const sycl::exception & exc) {
+    std::cerr << exc.what() << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
+    std::exit(1);
+}
+#endif
+
 static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
                                            const ggml_tensor * src1, ggml_tensor * dst) try {
     GGML_ASSERT(!ggml_is_transposed(src0));
@@ -5555,6 +5593,10 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         }
     } else if (use_mul_mat_q) {
         ggml_sycl_op_mul_mat<quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_q);
+#if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
+    } else if (!split && can_use_bf16_batched_gemm(src0, src1, dst)) {
+        ggml_sycl_mul_mat_batched_bf16(ctx, src0, src1, dst);
+#endif
     } else {
         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_sycl);
     }
