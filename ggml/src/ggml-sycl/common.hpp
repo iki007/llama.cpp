@@ -551,6 +551,24 @@ struct ggml_backend_sycl_context {
         opt_feature = ggml_sycl_info().devices[device].opt_feature;
     }
 
+    // pinned host memory for the async copies to this device (GGML_SYCL_ASYNC_DEV2DEV), used in turn
+    struct dev2dev_slot {
+        void *      data = nullptr;
+        size_t      size = 0;
+        sycl::event done; // the last copy that reads data
+    };
+    dev2dev_slot dev2dev_slots[8];
+    int          dev2dev_next = 0;
+
+    ~ggml_backend_sycl_context() {
+        for (auto & slot : dev2dev_slots) {
+            if (slot.data != nullptr) {
+                slot.done.wait();
+                sycl::free(slot.data, *stream());
+            }
+        }
+    }
+
     queue_ptr stream(int device, int stream) {
         if (qptrs[device][stream] == nullptr) {
             qptrs[device][stream] = &(dpct::get_device(device).default_queue());

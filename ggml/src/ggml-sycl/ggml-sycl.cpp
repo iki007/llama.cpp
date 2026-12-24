@@ -798,9 +798,12 @@ inline void free_aligned_mem_host(void * memblock) {
 struct ggml_backend_sycl_buffer_context {
     // pinned staging for uploads; the host fills one slot while the previous one transfers
     static constexpr size_t staging_slot_size = 8*1024*1024;
+    static constexpr size_t staging_max_slots = 256; // limit for the slots added by take_staging_slot()
 
     struct host_staging {
         void * data = nullptr;
+        std::vector<char *> slots; // the slots of data, and the ones added later
+        std::vector<char *> added;
         std::vector<sycl::event> events;
         std::vector<bool> submitted;
         int next = 0;
@@ -836,6 +839,35 @@ struct ggml_backend_sycl_buffer_context {
             sycl::free(staging.data, *stream);
             staging.data = nullptr;
         }
+        for (char * slot : staging.added) {
+            sycl::free(slot, *stream);
+        }
+        staging.added.clear();
+    }
+
+    // returns the next slot, once its previous upload is done. The uploads of the graph inputs (grow) queue behind the
+    // computation of earlier ubatches, so waiting for one stops pipeline parallelism: add a slot instead. This happens
+    // when the attention mask (n_ubatch * n_kv * 2 bytes) of the ubatches in flight does not fit in the slots
+    int take_staging_slot(bool grow) {
+        const int slot = staging.next;
+        if (staging.submitted[slot]) {
+            if (grow && staging.slots.size() < staging_max_slots &&
+                staging.events[slot].get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete) {
+                char * data = (char *) sycl::malloc_host(staging_slot_size, *stream);
+                if (data != nullptr) {
+                    // before the oldest slot, so that the slots stay in the order of their use
+                    staging.added.push_back(data);
+                    staging.slots.insert(staging.slots.begin() + slot, data);
+                    staging.events.insert(staging.events.begin() + slot, sycl::event());
+                    staging.submitted.insert(staging.submitted.begin() + slot, false);
+                }
+            }
+            if (staging.submitted[slot]) {
+                staging.events[slot].wait_and_throw();
+            }
+        }
+        staging.next = (slot + 1) % (int) staging.submitted.size();
+        return slot;
     }
 
     ~ggml_backend_sycl_buffer_context() {
@@ -953,6 +985,11 @@ static bool ggml_sycl_buffer_init_staging(ggml_backend_sycl_buffer_context * ctx
         if (ctx->staging.data != nullptr) {
             ctx->staging.events.resize(n_slots);
             ctx->staging.submitted.assign(n_slots, false);
+            ctx->staging.slots.resize(n_slots);
+            for (int i = 0; i < n_slots; ++i) {
+                ctx->staging.slots[i] = (char *) ctx->staging.data + i * ctx->staging_slot_size;
+            }
+            ctx->staging.next = 0;
         }
     }
     return ctx->staging.data != nullptr;
@@ -977,12 +1014,8 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
         size_t       remaining = size;
         while (remaining > 0) {
             const size_t chunk = std::min(remaining, ctx->staging_slot_size);
-            const int    slot  = ctx->staging.next;
-            ctx->staging.next = (ctx->staging.next + 1) % (int) ctx->staging.submitted.size();
-            if (ctx->staging.submitted[slot]) {
-                ctx->staging.events[slot].wait_and_throw();
-            }
-            void * stage = (char *) ctx->staging.data + slot * ctx->staging_slot_size;
+            const int    slot  = ctx->take_staging_slot(buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+            void *       stage = ctx->staging.slots[slot];
             memcpy(stage, src, chunk);
             ctx->staging.events[slot] = stream->memcpy(dst, stage, chunk);
             ctx->staging.submitted[slot] = true;
@@ -1036,12 +1069,8 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     const size_t rows_per_slot = ctx->staging_slot_size / size;
     for (size_t i0 = 0; i0 < n_copies; i0 += rows_per_slot) {
         const size_t n    = std::min(rows_per_slot, n_copies - i0);
-        const int    slot = ctx->staging.next;
-        ctx->staging.next = (ctx->staging.next + 1) % (int) ctx->staging.submitted.size();
-        if (ctx->staging.submitted[slot]) {
-            ctx->staging.events[slot].wait_and_throw();
-        }
-        char * stage = (char *) ctx->staging.data + slot * ctx->staging_slot_size;
+        const int    slot  = ctx->take_staging_slot(false);
+        char *       stage = ctx->staging.slots[slot];
         for (size_t i = 0; i < n; ++i) {
             memcpy(stage + i * size, src + (i0 + i) * stride_data, size);
         }
@@ -7028,29 +7057,54 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend,
-                                               const ggml_tensor *src,
-                                               ggml_tensor *dst) try {
-    ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
-    bool is_cpy_supported                = dst->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) &&
-                            ggml_backend_buffer_is_sycl(src->buffer);
-    GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
-    GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": dst", dst).c_str());
-    GGML_SYCL_DEBUG("%s", debug_get_tensor_str(" src", src).c_str());
-    GGML_SYCL_DEBUG(" is_cpy_supported=%d\n", is_cpy_supported);
-    if (is_cpy_supported) {
-        /*
-        DPCT1009:215: SYCL uses exceptions to report errors and does not use the
-        error codes. The original code was commented out and a warning string
-        was inserted. You need to rewrite this code.
-        */
-        const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
-        SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(
-            dst->data, src->data, ggml_nbytes(dst))));
-        return true;
+// copy between two devices through pinned host memory without blocking the host, so with -sm layer the first device can
+// start on the next ubatch while the later ones still work on this one
+static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst,
+                                               const ggml_tensor * src, ggml_tensor * dst) try {
+    static const int async_dev2dev = ggml_sycl_get_env("GGML_SYCL_ASYNC_DEV2DEV", 0);
+    if (!async_dev2dev || !ggml_backend_is_sycl(backend_src) || !ggml_backend_is_sycl(backend_dst)) {
+        return false;
+    }
+    ggml_backend_sycl_context * ctx_src = (ggml_backend_sycl_context *) backend_src->context;
+    ggml_backend_sycl_context * ctx_dst = (ggml_backend_sycl_context *) backend_dst->context;
+    ggml_backend_buffer_t       buf_src = src->view_src ? src->view_src->buffer : src->buffer;
+    ggml_backend_buffer_t       buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    if (ctx_src->device == ctx_dst->device ||
+        buf_src->buft != ggml_backend_sycl_buffer_type(ctx_src->device) ||
+        buf_dst->buft != ggml_backend_sycl_buffer_type(ctx_dst->device)) {
+        return false;
     }
 
-    return false;
+    const queue_ptr q_src = ctx_src->stream();
+    const queue_ptr q_dst = ctx_dst->stream();
+    const size_t    size  = ggml_nbytes(src);
+
+    // the few rows of a generated token: no ubatch follows that could overlap, and the host task costs more than the wait
+    if (size < 1024*1024) {
+        return false;
+    }
+
+    auto & slot = ctx_dst->dev2dev_slots[ctx_dst->dev2dev_next];
+    slot.done.wait_and_throw();
+    if (slot.size < size) {
+        if (slot.data != nullptr) {
+            sycl::free(slot.data, *q_dst);
+        }
+        slot.data = sycl::malloc_host(size, *q_dst);
+        slot.size = slot.data != nullptr ? size : 0;
+        if (slot.data == nullptr) {
+            return false;
+        }
+    }
+    ctx_dst->dev2dev_next = (ctx_dst->dev2dev_next + 1) % (int) std::size(ctx_dst->dev2dev_slots);
+
+    // both queues are in order: src is read after the work queued on it, dst is written after the work that still reads it
+    // a host task waits for the read: a command that depends on an event of the other device aborts in the level zero driver
+    // when the devices have no peer access (getDeviceCounterAllocForResidency in cmdlist_hw.inl, 26.44.40734)
+    sycl::event read = q_src->memcpy(slot.data, src->data, size);
+    q_dst->submit([&](sycl::handler & cgh) { cgh.host_task([read]() mutable { read.wait(); }); });
+    slot.done = q_dst->memcpy(dst->data, slot.data, size);
+    return true;
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -7764,9 +7818,7 @@ static ggml_backend_i ggml_backend_sycl_interface = {
     /* .get_tensor_async        = */ ggml_backend_sycl_get_tensor_async,
     /* .set_tensor_2d_async     = */ NULL,
     /* .get_tensor_2d_async     = */ NULL,
-    /* .cpy_tensor_async        = */ NULL, // ggml_backend_sycl_cpy_tensor_async,
-                                           // // TODO: update for the new
-                                           // interface
+    /* .cpy_tensor_async        = */ ggml_backend_sycl_cpy_tensor_async,
     /* .synchronize             = */ ggml_backend_sycl_synchronize,
     /* .graph_plan_create       = */ NULL,
     /* .graph_plan_free         = */ NULL,
