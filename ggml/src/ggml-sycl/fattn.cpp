@@ -519,8 +519,10 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
 
     size_t need_K = 0, need_V = 0, need_Q = 0, need_out = 0, need_scale = 0;
     if (onednn_supported) {
-        need_Q     = (size_t) H * q * d;
-        need_out   = (size_t) H * q * d;
+        // count the rows of all streams: the worst-case graph has n_seq_max streams of n_ubatch/n_seq_max tokens, and a
+        // ubatch with one stream of n_ubatch tokens must fit in its plan, or each prompt ubatch reallocates the graph
+        need_Q     = (size_t) H * q * Q->ne[3] * d;
+        need_out   = need_Q;
         need_scale = 1;
         // an f16 cache is bound in place, so it needs no staging copy
         if (!ggml_sycl_fattn_onednn_binds_kv(K, V)) {

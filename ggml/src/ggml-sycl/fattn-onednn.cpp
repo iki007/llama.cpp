@@ -101,7 +101,9 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     // 2. types other than f16 need different logical_tensor declaration
     // 3. the mask must be shape [1, 1, q, seq]
     // 4. sinks: excludes attention sink (Xiao et al., 2024) that can't be modeled by oneDNN graph
-    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1)) {
+    // the scratch size (use_shape_limit = false) must not depend on how a ubatch is split into streams, see
+    // ggml_sycl_fattn_get_extra(), so only the dispatch checks the number of streams
+    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || (use_shape_limit && mask->ne[3] != 1))) {
         return false;
     }
     if (sinks) {
@@ -115,7 +117,7 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     }
     // K and V must share head_dim: the SDPA graph uses a single `d` for both.
     const int64_t d = K->ne[0];
-    if (V->ne[0] != d || Q->ne[3] != 1) {
+    if (V->ne[0] != d || (use_shape_limit && Q->ne[3] != 1)) {
         return false;
     }
     // GQA must divide evenly.

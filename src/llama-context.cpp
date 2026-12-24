@@ -2743,6 +2743,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     do {
+        // the previous ubatch did not fit in the worst-case plan (see sched_graph_realloc): plan it again now and not on the
+        // next decode, or each ubatch of the rest of this batch reallocates the graph and waits for all devices
+        if (cparams.pipeline_parallel && sched_need_reserve) {
+            sched_reserve();
+        }
+
         const auto & ubatch = mctx->get_ubatch();
 
         // count the outputs in this ubatch
