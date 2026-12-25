@@ -4446,6 +4446,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
+        {"--spec-draft-n-prompt"}, "N",
+        string_format("draft-mtp: give the draft context only the last N positions of each prompt (default: %d, 0 = all)", params.speculative.draft.n_prompt),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("the value must not be negative");
+            }
+            params.speculative.draft.n_prompt = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_N_PROMPT"));
+    add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},
         string_format("offload draft sampling to the backend (default: %s)",
