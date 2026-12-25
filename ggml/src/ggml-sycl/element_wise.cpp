@@ -1544,3 +1544,117 @@ void ggml_sycl_trunc(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
     ggml_sycl_op_trunc(ctx, dst);
 }
+
+bool ggml_sycl_relu_clamp_sqr_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
+    if (!g_ggml_sycl_enable_fusion ||
+        !ggml_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR })) {
+        return false;
+    }
+
+    const ggml_tensor * scale_in  = cgraph->nodes[i];
+    const ggml_tensor * scale_out = cgraph->nodes[i + 2];
+    const ggml_tensor * src       = scale_in->src[0];
+    ggml_tensor *       dst       = cgraph->nodes[i + 4];
+
+    if (ggml_get_unary_op(cgraph->nodes[i + 1]) != GGML_UNARY_OP_TANH ||
+        ggml_get_unary_op(cgraph->nodes[i + 3]) != GGML_UNARY_OP_RELU ||
+        ggml_get_op_params_f32(scale_in, 1) != 0.0f || ggml_get_op_params_f32(scale_out, 1) != 0.0f ||
+        src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+
+    const float   s0 = ggml_get_op_params_f32(scale_in, 0);
+    const float   s1 = ggml_get_op_params_f32(scale_out, 0);
+    const float * x  = (const float *) src->data;
+    float *       y  = (float *) dst->data;
+    const int64_t k  = ggml_nelements(dst);
+
+    ctx.stream()->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(GGML_PAD(k, 256)), sycl::range<1>(256)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            const int64_t j = item.get_global_id(0);
+            if (j < k) {
+                y[j] = op_sqr(op_relu(op_tanh(x[j] * s0) * s1));
+            }
+        });
+    return true;
+}
+
+bool ggml_sycl_hc_mix_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
+#ifdef GGML_SYCL_HAS_BF16
+    constexpr int S = 3; // streams
+
+    if (!g_ggml_sycl_enable_fusion ||
+        !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_ADD }, { i + 2 })) {
+        return false;
+    }
+
+    const ggml_tensor * outer = cgraph->nodes[i];
+    const ggml_tensor * mixed = cgraph->nodes[i + 1];
+    ggml_tensor *       dst   = cgraph->nodes[i + 2];
+    if (dst->src[0] != outer || dst->src[1] != mixed) {
+        return false;
+    }
+
+    const ggml_tensor * w       = outer->src[0]; // [1, S]
+    const ggml_tensor * u       = outer->src[1]; // [1, n]
+    const ggml_tensor * mix     = mixed->src[0]; // [S, S]
+    const ggml_tensor * streams = mixed->src[1]; // [S, n]
+    const int64_t       n       = u->ne[1];
+
+    if (w->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 || mix->type != GGML_TYPE_BF16 ||
+        streams->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        w->ne[0] != 1 || w->ne[1] != S || mix->ne[0] != S || mix->ne[1] != S || streams->ne[0] != S || streams->ne[1] != n ||
+        ggml_nelements(w) != S || ggml_nelements(mix) != S*S || ggml_nelements(u) != n || ggml_nelements(dst) != S*n ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(u) || !ggml_is_contiguous(mix) ||
+        !ggml_is_contiguous(streams) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    // the inputs may have been freed for the intermediates that are not written here
+    const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data;
+        const char * b0 = (const char *) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    if (overlaps(dst, u) || (overlaps(dst, streams) && dst->data != streams->data)) {
+        return false;
+    }
+
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+
+    const float * w_d   = (const float *) w->data;
+    const float * u_d   = (const float *) u->data;
+    const float * s_d   = (const float *) streams->data;
+    float *       dst_d = (float *) dst->data;
+    const auto *  mix_d = (const sycl::ext::oneapi::bfloat16 *) mix->data;
+
+    ctx.stream()->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(GGML_PAD(n, 256)), sycl::range<1>(256)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            const int64_t j = item.get_global_id(0);
+            if (j >= n) {
+                return;
+            }
+            // mul_mat with BF16 weights rounds its input to BF16
+            const float x0 = (float) sycl::ext::oneapi::bfloat16(s_d[S*j + 0]);
+            const float x1 = (float) sycl::ext::oneapi::bfloat16(s_d[S*j + 1]);
+            const float x2 = (float) sycl::ext::oneapi::bfloat16(s_d[S*j + 2]);
+            const float uj = u_d[j];
+            for (int m = 0; m < S; ++m) {
+                dst_d[S*j + m] = w_d[m]*uj + (float) mix_d[S*m + 0]*x0 + (float) mix_d[S*m + 1]*x1 + (float) mix_d[S*m + 2]*x2;
+            }
+        });
+    return true;
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(cgraph);
+    GGML_UNUSED(i);
+    return false;
+#endif
+}

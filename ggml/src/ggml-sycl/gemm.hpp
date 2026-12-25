@@ -94,6 +94,48 @@ public:
 
         gemm(ctx, m, n, k, a, at, 1, k, k * m, b, bt, 1, k, n * k, c, ct, q, 1, 1);
     }
+
+    // row_gemm with a = Q8_0 weights in the reorder layout ([m*k] int8, then [m][k/32] f16 scales) and f16 b, f32 c.
+    // The weights are decoded inside the GEMM.
+    static void row_gemm_q8_0(ggml_backend_sycl_context & ctx, int m, int n, int k,
+        const void * a, const void * b, void * c, const queue_ptr & q) {
+        auto stream = ctx.stream_dnnl(q);
+        auto eng = ctx.engine_dnnl(q);
+
+        // oneDNN ignores the strides of the scales, they must be [k/32][m]
+        const int64_t n_grp = k / 32;
+        ggml_sycl_pool_alloc<sycl::half> scales(ctx.pool(), n_grp * m);
+        const sycl::half * d_in  = (const sycl::half *) ((const char *) a + (int64_t) m * k);
+        sycl::half *       d_out = scales.get();
+        q->parallel_for(sycl::range<2>(n_grp, m), [=](sycl::item<2> it) {
+            d_out[it.get_linear_id()] = d_in[it.get_id(1) * n_grp + it.get_id(0)];
+        });
+
+        // the weights must be the second operand, so this computes c^T = b^T a^T
+        const auto b_md = dnnl::memory::desc({ n, k }, dt::f16, dnnl::memory::dims{ k, 1 });
+        const auto a_md = dnnl::memory::desc({ k, m }, dt::s8,  dnnl::memory::dims{ 1, k });
+        const auto c_md = dnnl::memory::desc({ n, m }, dt::f32, dnnl::memory::dims{ m, 1 });
+        const auto d_md = dnnl::memory::desc({ n_grp, m }, dt::f16, tag::ab);
+
+        dnnl::primitive_attr attr;
+        attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+        attr.set_fpmath_mode(dnnl::fpmath_mode::f16, /*apply_to_int=*/true);
+        attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) + (1 << 1), { 32, 1 }, dt::f16);
+
+        const auto pd = dnnl::matmul::primitive_desc(eng, b_md, a_md, c_md, attr);
+
+        const auto scratchpad_md = pd.scratchpad_desc();
+        ggml_sycl_pool_alloc<uint8_t> scratchpad(ctx.pool());
+        void * scratchpad_ptr = scratchpad_md.get_size() > 0 ? scratchpad.alloc(scratchpad_md.get_size()) : nullptr;
+
+        dnnl::matmul(pd).execute(stream, {
+            { DNNL_ARG_SRC,        dnnl::memory(b_md, eng, const_cast<void *>(b)) },
+            { DNNL_ARG_WEIGHTS,    dnnl::memory(a_md, eng, const_cast<void *>(a)) },
+            { DNNL_ARG_DST,        dnnl::memory(c_md, eng, c) },
+            { DNNL_ARG_SCRATCHPAD, dnnl::memory(scratchpad_md, eng, scratchpad_ptr) },
+            { DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, dnnl::memory(d_md, eng, d_out) },
+        });
+    }
 };
 
 #endif

@@ -1007,6 +1007,64 @@ struct test_add_unary_mul : public test_case {
     }
 };
 
+// SCALE + TANH + SCALE + RELU + SQR: squared relu with a smooth limit (NemoChonk FFN)
+struct test_relu_clamp_sqr_fusion : public test_case {
+    const std::array<int64_t, 4> ne;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RELU_CLAMP_SQR_FUSION";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override { return VARS_TO_STR1(ne); }
+
+    test_relu_clamp_sqr_fusion(std::array<int64_t, 4> ne) : ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(a, "a");
+        return ggml_sqr(ctx, ggml_relu(ctx, ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, a, 1.0f/16.0f)), 16.0f)));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -40.0f, 40.0f);
+        }
+    }
+};
+
+// MUL_MAT + MUL_MAT + ADD: write of static hyper-connections (NemoChonk), streams = w*u + mix*streams
+struct test_hc_mix_fusion : public test_case {
+    const int64_t n;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_MIX_FUSION";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override { return VARS_TO_STR1(n); }
+
+    test_hc_mix_fusion(int64_t n) : n(n) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w       = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_tensor * u       = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_tensor * mix     = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 3, 3);
+        ggml_tensor * streams = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, n);
+        ggml_set_name(w,       "w");
+        ggml_set_name(u,       "u");
+        ggml_set_name(mix,     "mix");
+        ggml_set_name(streams, "streams");
+        return ggml_add(ctx,
+                ggml_mul_mat(ctx, ggml_reshape_2d(ctx, w, 1, 3), ggml_reshape_2d(ctx, u, 1, n)),
+                ggml_mul_mat(ctx, mix, streams));
+    }
+};
+
 struct test_unary_scale_fusion : public test_case {
     const ggml_unary_op op;
     const ggml_type type;
@@ -4326,6 +4384,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_GELU,       type, { 256, 16, 1, 1 }, 0.25f, 0.0f, 1.0f, 0.0f, "glu_guard"));
     }
     test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SIGMOID, GGML_TYPE_F32, { 256, 16, 1, 1 }, 0.25f, 0.0f, 2.0f, 0.0f, "lower"));
+
+    test_cases.emplace_back(new test_relu_clamp_sqr_fusion({ 133, 7, 1, 1 }));
+    test_cases.emplace_back(new test_relu_clamp_sqr_fusion({ 4096, 10, 33, 1 }));
+    test_cases.emplace_back(new test_hc_mix_fusion(77));
+    test_cases.emplace_back(new test_hc_mix_fusion(3072));
+    test_cases.emplace_back(new test_hc_mix_fusion(3072*65));
 
     // SNAKE activation fusion: x + sin(a*x)^2 * inv_b
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {

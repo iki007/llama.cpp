@@ -74,6 +74,171 @@ static void launch_gated_delta_net_esimd(const float *   q,
             }
         });
 }
+
+// Number of state updates per token when q, g and v were padded for a product of Householder updates: q is zero except
+// for the last update, g except for the first one, and only the first n_cols columns of v are used. 1 if not.
+static int gdn_updates_per_token(const ggml_tensor * dst, int64_t & n_cols) {
+    const auto pad_of = [](const ggml_tensor * t) -> const ggml_tensor * {
+        while (t->op == GGML_OP_RESHAPE) {
+            t = t->src[0];
+        }
+        return t->op == GGML_OP_PAD ? t : nullptr;
+    };
+    // only the padding at index p is set, returns it
+    const auto only_pad = [](const ggml_tensor * t, int p) -> int {
+        for (int i = 0; i < 9; ++i) {
+            if (i != p && ggml_get_op_params_i32(t, i) != 0) {
+                return 0;
+            }
+        }
+        return ggml_get_op_params_i32(t, p);
+    };
+
+    const ggml_tensor * q = pad_of(dst->src[0]);
+    const ggml_tensor * v = pad_of(dst->src[2]);
+    const ggml_tensor * g = pad_of(dst->src[3]);
+    if (!q || !v || !g) {
+        return 1;
+    }
+
+    const int64_t S = dst->src[2]->ne[0];
+    const int64_t H = dst->src[2]->ne[1];
+    const int     r = 1 + only_pad(q, 4); // [S, H, r, n]
+    if (r == 1 || 1 + only_pad(g, 3) != r || q->ne[0] != S || q->ne[1] != H || q->ne[2] != r ||
+        g->ne[0] != H || g->ne[1] != r || v->ne[0] != S) {
+        return 1;
+    }
+    n_cols = S - only_pad(v, 1);
+    return r;
+}
+
+// A token is R updates: the gate belongs to the first, the output to the last. They are applied together:
+//   d_i = beta_i*(v_i - g*S^T k_i - sum_{j<i} (k_i.k_j)*d_j),  S = g*S + sum_i k_i*d_i,  attn = S^T q
+// C state columns per work-item share the q and k loads. The columns from n_cols on are zero and stay zero.
+template <int R, int C>
+static void launch_gated_delta_net_grouped_esimd(const float *   q,
+                                                 const float *   k,
+                                                 const float *   v,
+                                                 const float *   g,
+                                                 const float *   beta,
+                                                 const float *   curr_state,
+                                                 float *         dst,
+                                                 float *         state,
+                                                 int64_t         H,
+                                                 int64_t         n_updates,
+                                                 int64_t         n_seqs,
+                                                 int64_t         n_cols,
+                                                 int64_t         sq1,
+                                                 int64_t         sq2,
+                                                 int64_t         sq3,
+                                                 int64_t         sk1,
+                                                 int64_t         sk2,
+                                                 int64_t         sk3,
+                                                 int64_t         sv1,
+                                                 int64_t         sv2,
+                                                 int64_t         sv3,
+                                                 int64_t         sb1,
+                                                 int64_t         sb2,
+                                                 int64_t         sb3,
+                                                 float           scale,
+                                                 dpct::queue_ptr stream) {
+    constexpr int S_v    = 128;
+    const int64_t n_wide = (S_v - n_cols) / C; // zero blocks of C columns
+    const int64_t n_wi   = n_cols / C;
+    stream->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>((size_t) n_seqs, (size_t) H, (size_t) n_wi), sycl::range<3>(1, 1, (size_t) n_wi)),
+        [=](sycl::nd_item<3> it) [[intel::sycl_explicit_simd]] {
+            using namespace sycl::ext::intel::esimd;
+            constexpr int VL = 16;
+
+            const int64_t block    = it.get_global_id(2);
+            const int64_t h_idx    = it.get_group(1);
+            const int64_t sequence = it.get_group(0);
+            const int64_t col0     = block * C;
+            const int64_t head     = (sequence * H + h_idx) * S_v * S_v;
+
+            const auto dot = [](simd<float, S_v> a, simd<float, S_v> b) SYCL_ESIMD_FUNCTION {
+                simd<float, VL> acc = a.template select<VL, 1>(0) * b.template select<VL, 1>(0);
+                for (int i = VL; i < S_v; i += VL) {
+                    acc += a.template select<VL, 1>(i) * b.template select<VL, 1>(i);
+                }
+                return reduce<float>(acc, std::plus<>());
+            };
+
+            simd<float, S_v * C> s;
+            for (int c = 0; c < C; ++c) {
+                s.template select<S_v, 1>(c * S_v) = block_load<float, S_v>(curr_state + head + (col0 + c) * S_v);
+            }
+
+            const float * q_p = q + sequence * sq3 + h_idx * sq1;
+            const float * k_p = k + sequence * sk3 + h_idx * sk1;
+            const float * v_p = v + sequence * sv3 + h_idx * sv1 + col0;
+            const float * g_p = g + sequence * sb3 + h_idx * sb1;
+            const float * b_p = beta + sequence * sb3 + h_idx * sb1;
+            float *       a_p = dst + (sequence * n_updates * H + h_idx) * S_v;
+
+            const simd<float, C> zero = 0.0f;
+
+            for (int64_t t = 0; t < n_updates; t += R) {
+                simd<float, S_v * R> ks;
+                simd<float, C * R>   d; // v, then d
+                float                b[R];
+                for (int i = 0; i < R; ++i) {
+                    ks.template select<S_v, 1>(i * S_v) = block_load<float, S_v>(k_p + (t + i) * sk2);
+                    d.template select<C, 1>(i * C)      = block_load<float, C>(v_p + (t + i) * sv2, properties{alignment<4>});
+                    b[i]                                = b_p[(t + i) * sb2];
+                }
+                const simd<float, S_v> q_t   = block_load<float, S_v>(q_p + (t + R - 1) * sq2);
+                const float            g_val = exp(g_p[t * sb2]);
+
+                simd<float, C> out;
+                simd<float, C> kv[R];
+                for (int c = 0; c < C; ++c) {
+                    const simd<float, S_v> s_c = s.template select<S_v, 1>(c * S_v);
+                    for (int i = 0; i < R; ++i) {
+                        kv[i][c] = dot(s_c, ks.template select<S_v, 1>(i * S_v));
+                    }
+                    out[c] = dot(s_c, q_t);
+                }
+
+                out *= g_val;
+                for (int i = 0; i < R; ++i) {
+                    const simd<float, S_v> k_i = ks.template select<S_v, 1>(i * S_v);
+                    simd<float, C>         e   = d.template select<C, 1>(i * C) - g_val * kv[i];
+                    for (int j = 0; j < i; ++j) {
+                        e -= dot(k_i, ks.template select<S_v, 1>(j * S_v)) * d.template select<C, 1>(j * C);
+                    }
+                    e *= b[i];
+                    out += dot(k_i, q_t) * e;
+                    d.template select<C, 1>(i * C) = e;
+                }
+
+                for (int c = 0; c < C; ++c) {
+                    simd<float, S_v> s_c = g_val * s.template select<S_v, 1>(c * S_v);
+                    for (int i = 0; i < R; ++i) {
+                        s_c += ks.template select<S_v, 1>(i * S_v) * (float) d[i * C + c];
+                    }
+                    s.template select<S_v, 1>(c * S_v) = s_c;
+                }
+
+                out *= scale;
+                for (int i = 0; i < R; ++i) {
+                    float * a_t = a_p + (t + i) * S_v * H;
+                    block_store<float, C>(a_t + col0, i == R - 1 ? out : zero, properties{alignment<4>});
+                    for (int64_t z = block; z < n_wide; z += n_wi) {
+                        block_store<float, C>(a_t + n_cols + z * C, zero, properties{alignment<4>});
+                    }
+                }
+            }
+
+            for (int c = 0; c < C; ++c) {
+                block_store<float, S_v>(state + head + (col0 + c) * S_v, s.template select<S_v, 1>(c * S_v));
+                for (int64_t z = block; z < n_wide; z += n_wi) {
+                    block_store<float, S_v>(state + head + (n_cols + z * C + c) * S_v, simd<float, S_v>(0.0f));
+                }
+            }
+        });
+}
 #endif
 
 // Warps per work-group. 2 is 13% faster than 4 at 4 columns per warp on Arc Pro B70.
@@ -598,6 +763,14 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
     if (src_pk == nullptr && !kda && S_v == 128 && g_ggml_sycl_enable_esimd && state_slot_stride % 4 == 0 && (uintptr_t) state_d % 16 == 0) {
+        constexpr int C      = 4;
+        int64_t       n_cols = S_v;
+        if (g_ggml_sycl_enable_fusion && K == 1 && neq1 == H && neq3 == n_seqs && nek3 == n_seqs &&
+            gdn_updates_per_token(dst, n_cols) == 3 && n_tokens % 3 == 0 && n_cols > 0 && n_cols % C == 0) {
+            launch_gated_delta_net_grouped_esimd<3, C>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, n_cols,
+                                                       sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, scale, stream);
+            return;
+        }
         launch_gated_delta_net_esimd(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3,
                                      sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
         return;

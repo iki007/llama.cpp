@@ -323,6 +323,73 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+// GGML_OP_GATED_DELTA_NET with r updates per token: q, g and v are padded as in NemoChonk
+struct test_gated_delta_net_grouped : public test_case {
+    const int64_t head_count;
+    const int64_t n_tokens;
+    const int64_t n_seqs;
+    const int64_t n_cols;
+    const int64_t r = 3;
+
+    std::string vars() override { return VARS_TO_STR4(head_count, n_tokens, n_seqs, n_cols); }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATED_DELTA_NET_GROUPED";
+    }
+
+    test_gated_delta_net_grouped(int64_t head_count, int64_t n_tokens, int64_t n_seqs, int64_t n_cols)
+        : head_count(head_count), n_tokens(n_tokens), n_seqs(n_seqs), n_cols(n_cols) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t d = 128;
+        const int64_t h = head_count;
+        const int64_t n = n_tokens*n_seqs;
+
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, h, 1, n);
+        ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, h, r, n);
+        ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_cols, h, r, n);
+        ggml_tensor * g     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, h, 1, n);
+        ggml_tensor * beta  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, h*r, n);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, n_cols, h, n_seqs);
+        ggml_set_name(q,     "q");
+        ggml_set_name(k,     "k");
+        ggml_set_name(v,     "v");
+        ggml_set_name(g,     "g");
+        ggml_set_name(beta,  "beta");
+        ggml_set_name(state, "state");
+
+        // the columns that v does not use are zero in the state too
+        state = ggml_pad(ctx, state, 0, d - n_cols, 0, 0);
+        q = ggml_pad_ext(ctx, ggml_l2_norm(ctx, q, 1e-6f), 0, 0, 0, 0, r - 1, 0, 0, 0);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+        g = ggml_pad(ctx, g, 0, r - 1, 0, 0);
+        v = ggml_pad(ctx, v, d - n_cols, 0, 0, 0);
+
+        return ggml_gated_delta_net_ext(ctx,
+                ggml_reshape_4d(ctx, q,    d, h, n_tokens*r, n_seqs),
+                ggml_reshape_4d(ctx, k,    d, h, n_tokens*r, n_seqs),
+                ggml_reshape_4d(ctx, v,    d, h, n_tokens*r, n_seqs),
+                ggml_reshape_4d(ctx, g,    1, h, n_tokens*r, n_seqs),
+                ggml_reshape_4d(ctx, beta, 1, h, n_tokens*r, n_seqs),
+                state, nullptr, nullptr, nullptr, nullptr, false);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -0.1f, -1e-4f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET with a replay of pending tokens (ggml_gated_delta_net_replay)
 struct test_gated_delta_net_replay : public test_case {
     const int64_t head_count; // k heads
@@ -597,6 +664,12 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gla(GGML_TYPE_F32, 32, 64, 32, 4));
     test_cases.emplace_back(new test_gla(GGML_TYPE_F32, 32, 64, 128, 4));
 
+    for (int64_t n_cols : { 64, 128, 40 }) {
+        test_cases.emplace_back(new test_gated_delta_net_grouped(24,   1, 1, n_cols));
+        test_cases.emplace_back(new test_gated_delta_net_grouped( 4,   3, 2, n_cols));
+        test_cases.emplace_back(new test_gated_delta_net_grouped(24, 130, 2, n_cols));
+    }
+    test_cases.emplace_back(new test_gated_delta_net_grouped(24, 512, 1, 64));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     // BF16 q, k, v: one token at a time and the chunked kernel (both with a strided v), KDA, replay (KDA too) with both
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 2, true, false, false, false, false, false, -20.0f, GGML_TYPE_BF16));

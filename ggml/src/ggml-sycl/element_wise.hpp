@@ -144,4 +144,11 @@ void ggml_sycl_op_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor *
 void ggml_sycl_op_add_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor * add_node,
                                       ggml_tensor * unary_node, ggml_tensor * mul_node);
 
+// fused f32 SCALE + TANH + SCALE + RELU + SQR (a squared relu with a smooth limit); returns false when the chain at i is
+// something else
+bool ggml_sycl_relu_clamp_sqr_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+
+// fused w*u + mix*streams: MUL_MAT + MUL_MAT + ADD of static hyper-connections; returns false when not matched
+bool ggml_sycl_hc_mix_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
+
 #endif // GGML_SYCL_ELEMENTWISE_HPP

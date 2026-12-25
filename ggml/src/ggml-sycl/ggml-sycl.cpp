@@ -3534,6 +3534,14 @@ inline void ggml_sycl_op_mul_mat_sycl(
                 ? (const sycl::half *)src1_ddf_i
                 : c1.buf->get();
 
+#if GGML_SYCL_DNNL
+        if (src0->type == GGML_TYPE_Q8_0 && src0_reordered && g_ggml_sycl_enable_dnn &&
+            ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) && ldc == row_diff) {
+            DnnlGemmWrapper::row_gemm_q8_0(ctx, row_diff, src1_ncols, ne10, src0_dd_i, src1_ptr, dst_dd_i, stream);
+            return;
+        }
+#endif
+
         ggml_sycl_pool_alloc<sycl::half> src0_as_f16(ctx.pool());
         if (src0->type != GGML_TYPE_F16) {
             scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
@@ -7386,6 +7394,16 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
 
         if (node->op == GGML_OP_MUL_MAT && ggml_sycl_mul_mat_glu_fused(*sycl_ctx, cgraph, i)) {
+            i += 2;
+            continue;
+        }
+
+        if (node->op == GGML_OP_SCALE && ggml_sycl_relu_clamp_sqr_fused(*sycl_ctx, cgraph, i)) {
+            i += 4;
+            continue;
+        }
+
+        if (node->op == GGML_OP_MUL_MAT && ggml_sycl_hc_mix_fused(*sycl_ctx, cgraph, i)) {
             i += 2;
             continue;
         }
