@@ -2205,6 +2205,7 @@ static void ggml_compute_forward_fill_f32(const ggml_compute_params * params, gg
 
 static void ggml_compute_forward_fill_f16(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_fp16_t c = GGML_CPU_FP32_TO_FP16(ggml_get_op_params_f32(dst, 0));
+    const int32_t * offsets = ggml_causal_mask_offsets(dst);
 
     GGML_TENSOR_LOCALS(int64_t, ne, dst, ne);
     GGML_TENSOR_LOCALS(size_t,  nb, dst, nb);
@@ -2219,6 +2220,9 @@ static void ggml_compute_forward_fill_f16(const ggml_compute_params * params, gg
         ggml_fp16_t * dst_ptr  = (ggml_fp16_t *) ((char *) dst->data + i03*nb3 + i02*nb2 + i01*nb1);
 
         ggml_vec_set_f16(ne0, dst_ptr, c);
+        if (offsets) {
+            memset(dst_ptr, 0, std::clamp<int64_t>(i01 + offsets[i03] + 1, 0, ne0)*sizeof(ggml_fp16_t));
+        }
     }
 }
 
@@ -2242,9 +2246,7 @@ static void ggml_compute_forward_fill_bf16(const ggml_compute_params * params, g
 }
 
 void ggml_compute_forward_fill(const ggml_compute_params * params, ggml_tensor * dst) {
-    const ggml_tensor * src0 = dst->src[0];
-
-    switch (src0->type) {
+    switch (dst->type) {
         case GGML_TYPE_F32:
             {
                 ggml_compute_forward_fill_f32(params, dst);
@@ -2259,7 +2261,7 @@ void ggml_compute_forward_fill(const ggml_compute_params * params, ggml_tensor *
             } break;
         default:
             {
-                GGML_ABORT("unsupported type for ggml_compute_forward_fill: %s", ggml_type_name(src0->type));
+                GGML_ABORT("unsupported type for ggml_compute_forward_fill: %s", ggml_type_name(dst->type));
             }
     }
 }

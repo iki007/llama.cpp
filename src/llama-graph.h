@@ -444,6 +444,9 @@ public:
 
     llm_attn_mask self_attn_mask;
 
+    // offsets baked into the graph's ggml_causal_mask nodes, empty if it uses self_attn_mask
+    std::vector<int32_t> causal_offs;
+
     // note: assumes v_rot^2 == I
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;

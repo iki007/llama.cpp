@@ -3421,6 +3421,35 @@ struct test_fill : public test_case {
     }
 };
 
+// ggml_causal_mask (GGML_OP_FILL without a source)
+struct test_causal_mask : public test_case {
+    const int64_t              n_kv;
+    const int64_t              n_tokens;
+    const std::vector<int32_t> offsets; // one per stream
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CAUSAL_MASK";
+    }
+
+    std::string vars() override {
+        std::string s = VARS_TO_STR2(n_kv, n_tokens) + ",offsets=";
+        for (int32_t o : offsets) {
+            s += std::to_string(o) + ";";
+        }
+        return s;
+    }
+
+    test_causal_mask(int64_t n_kv, int64_t n_tokens, std::vector<int32_t> offsets)
+        : n_kv(n_kv), n_tokens(n_tokens), offsets(std::move(offsets)) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = ggml_causal_mask(ctx, n_kv, n_tokens, offsets.size(), offsets.data());
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SLEEP (for scheduler testing only)
 struct test_sleep : public test_case {
     const ggml_type              type;
@@ -4957,6 +4986,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_fill(-152.0f, GGML_TYPE_F16, { 800, 600, 4, 4 }));
     test_cases.emplace_back(new test_fill(3.5f, GGML_TYPE_F16, { 2048, 512, 2, 2 }));
     test_cases.emplace_back(new test_fill(2.0f, GGML_TYPE_BF16, { 303, 207, 11, 3 }));
+    test_cases.emplace_back(new test_causal_mask(  256,   1, { 0 }));
+    test_cases.emplace_back(new test_causal_mask( 4096, 130, { 1001 }));
+    test_cases.emplace_back(new test_causal_mask( 4096, 128, { 3968, 7 })); // up to the last cell; streams at different depths
+    test_cases.emplace_back(new test_causal_mask(65536,  77, { 0, 65000, 31 }));
     test_cases.emplace_back(new test_fill(0.0f, GGML_TYPE_F32, { 303, 7, 1, 1 }, 1));
     test_cases.emplace_back(new test_fill(2.0f, GGML_TYPE_F32, { 96, 4, 1, 1 }, 37));
     test_cases.emplace_back(new test_fill(2.0f, GGML_TYPE_F16, { 303, 7, 1, 1 }, 3));

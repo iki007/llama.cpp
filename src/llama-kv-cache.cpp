@@ -2132,22 +2132,26 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 // cell is empty, of another sequence, or of s past the last position, so the causal rule masks it.
 // Returns p0 then, else -1. Plain causal attention only: no SWA, ALiBi or 2D positions.
 int32_t llama_kv_cache::get_implicit_causal_offset(const llama_ubatch & ubatch, uint32_t n_kv) const {
-    if (swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi || ubatch.n_tokens == 0 || ubatch.is_pos_2d()) {
+    return get_implicit_causal_offset(ubatch, n_kv, 0, ubatch.n_tokens);
+}
+
+int32_t llama_kv_cache::get_implicit_causal_offset(const llama_ubatch & ubatch, uint32_t n_kv, uint32_t i0, uint32_t n) const {
+    if (swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi || n == 0 || ubatch.is_pos_2d()) {
         return -1;
     }
 
-    const llama_seq_id s  = ubatch.seq_id[0][0];
-    const llama_pos    p0 = ubatch.pos[0];
+    const llama_seq_id s  = ubatch.seq_id[i0][0];
+    const llama_pos    p0 = ubatch.pos[i0];
     if (s < 0 || (size_t) s >= seq_to_stream.size() || p0 < 0) {
         return -1;
     }
-    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-        if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != s || ubatch.pos[i] != p0 + (llama_pos) i) {
+    for (uint32_t i = 0; i < n; ++i) {
+        if (ubatch.n_seq_id[i0 + i] != 1 || ubatch.seq_id[i0 + i][0] != s || ubatch.pos[i0 + i] != p0 + (llama_pos) i) {
             return -1;
         }
     }
 
-    const int64_t n_used = (int64_t) p0 + ubatch.n_tokens;
+    const int64_t n_used = (int64_t) p0 + n;
     if (n_used > (int64_t) n_kv) {
         return -1;
     }
@@ -3390,6 +3394,25 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 int32_t llama_kv_cache_context::get_implicit_causal_offset(const llama_ubatch & ubatch) const {
     return kv->get_implicit_causal_offset(ubatch, n_kv);
+}
+
+std::vector<int32_t> llama_kv_cache_context::get_causal_offsets(const llama_ubatch & ubatch, bool kv_unified) const {
+    const uint32_t n_stream = kv_unified ? 1 : ubatch.n_seqs_unq;
+    const uint32_t n_tps    = ubatch.n_tokens/n_stream;
+
+    if (ubatches.empty()) {
+        // graph reservation: the cells are not known, the offsets do not change the sizes
+        return std::vector<int32_t>(n_stream, 0);
+    }
+
+    std::vector<int32_t> res;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        res.push_back(kv->get_implicit_causal_offset(ubatch, n_kv, s*n_tps, n_tps));
+        if (res.back() < 0) {
+            return {};
+        }
+    }
+    return res;
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {

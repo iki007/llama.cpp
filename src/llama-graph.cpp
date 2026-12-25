@@ -801,6 +801,7 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+    res &= causal_offs.empty() || causal_offs == mctx->get_causal_offsets(params.ubatch, params.cparams.kv_unified);
 
     return res;
 }

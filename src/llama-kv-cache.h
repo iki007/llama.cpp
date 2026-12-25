@@ -210,6 +210,8 @@ public:
     // offset of an implicit causal mask (ggml_flash_attn_ext_set_causal) equal to this ubatch's KQ mask over
     // the first n_kv cells, or -1 (see llama-kv-cache.cpp)
     int32_t get_implicit_causal_offset(const llama_ubatch & ubatch, uint32_t n_kv) const;
+    // the same for tokens [i0, i0 + n) of the ubatch
+    int32_t get_implicit_causal_offset(const llama_ubatch & ubatch, uint32_t n_kv, uint32_t i0, uint32_t n) const;
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -460,6 +462,8 @@ public:
     uint32_t get_n_kv_rows() const;
 
     int32_t get_implicit_causal_offset(const llama_ubatch & ubatch) const;
+    // one offset per stream of the ubatch, empty if any stream's mask is not a plain causal prefix
+    std::vector<int32_t> get_causal_offsets(const llama_ubatch & ubatch, bool kv_unified) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;

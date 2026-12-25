@@ -5479,6 +5479,33 @@ struct ggml_tensor * ggml_fill_inplace(
     return ggml_fill_impl(ctx, a, c, true);
 }
 
+struct ggml_tensor * ggml_causal_mask(
+    struct ggml_context * ctx,
+    int64_t               n_kv,
+    int64_t               n_tokens,
+    int64_t               n_stream,
+    const int32_t       * offsets) {
+    GGML_ASSERT(n_kv % 8 == 0);
+    GGML_ASSERT(n_stream <= GGML_CAUSAL_MASK_MAX_STREAMS);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_tokens, 1, n_stream);
+
+    ggml_set_op_params_f32(result, 0, -INFINITY);
+    for (int64_t s = 0; s < n_stream; ++s) {
+        ggml_set_op_params_i32(result, 1 + s, offsets[s]);
+    }
+
+    result->op = GGML_OP_FILL;
+
+    return result;
+}
+
+const int32_t * ggml_causal_mask_offsets(const struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FILL);
+
+    return a->src[0] ? NULL : a->op_params + 1;
+}
+
 // ggml_argsort
 
 struct ggml_tensor * ggml_argsort(

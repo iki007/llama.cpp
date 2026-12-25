@@ -1785,6 +1785,8 @@ struct llama_model_nemochonk : public llama_model_base {
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
         // the cells picked by the indexer, nullptr while the whole cache fits in top_k
         ggml_tensor * build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        void build_indexer_inputs(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, ggml_tensor ** q, ggml_tensor ** weights);
+        ggml_tensor * build_mqa_chunked(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, int il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
     };
 };

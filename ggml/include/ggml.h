@@ -2243,6 +2243,20 @@ extern "C" {
             struct ggml_tensor  * a,
             float                 c);
 
+    #define GGML_CAUSAL_MASK_MAX_STREAMS 8
+
+    // F16 causal mask [n_kv, n_tokens, 1, n_stream]: 0 where i0 <= i1 + offsets[i3], else -INFINITY
+    // stored as GGML_OP_FILL without a source. Only the CPU, CUDA and SYCL backends honour it. n_kv % 8 == 0
+    GGML_API struct ggml_tensor * ggml_causal_mask(
+            struct ggml_context * ctx,
+            int64_t               n_kv,
+            int64_t               n_tokens,
+            int64_t               n_stream,
+            const int32_t       * offsets);
+
+    // offsets of a ggml_causal_mask node, NULL for a plain fill
+    GGML_API const int32_t * ggml_causal_mask_offsets(const struct ggml_tensor * a);
+
     // Ref: https://github.com/CompVis/stable-diffusion/blob/main/ldm/modules/diffusionmodules/util.py#L151
     // timesteps: [N,]
     // return: [N, dim]
