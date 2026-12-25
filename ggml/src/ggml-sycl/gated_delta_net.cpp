@@ -115,6 +115,9 @@ static int gdn_updates_per_token(const ggml_tensor * dst, int64_t & n_cols) {
 // A token is R updates: the gate belongs to the first, the output to the last. They are applied together:
 //   d_i = beta_i*(v_i - g*S^T k_i - sum_{j<i} (k_i.k_j)*d_j),  S = g*S + sum_i k_i*d_i,  attn = S^T q
 // C state columns per work-item share the q and k loads. The columns from n_cols on are zero and stay zero.
+#ifndef GDN_PREFETCH
+#    define GDN_PREFETCH 4 // tokens ahead
+#endif
 template <int R, int C>
 static void launch_gated_delta_net_grouped_esimd(const float *   q,
                                                  const float *   k,
@@ -157,12 +160,16 @@ static void launch_gated_delta_net_grouped_esimd(const float *   q,
             const int64_t col0     = block * C;
             const int64_t head     = (sequence * H + h_idx) * S_v * S_v;
 
-            const auto dot = [](simd<float, S_v> a, simd<float, S_v> b) SYCL_ESIMD_FUNCTION {
-                simd<float, VL> acc = a.template select<VL, 1>(0) * b.template select<VL, 1>(0);
-                for (int i = VL; i < S_v; i += VL) {
-                    acc += a.template select<VL, 1>(i) * b.template select<VL, 1>(i);
-                }
-                return reduce<float>(acc, std::plus<>());
+            // sums of N groups of VL values
+            const auto sums = []<int N>(simd<float, N * VL> x) SYCL_ESIMD_FUNCTION {
+                simd<float, N * 8> x8 = x.template bit_cast_view<float, N, 16>().template select<N, 1, 8, 1>(0, 0) +
+                                        x.template bit_cast_view<float, N, 16>().template select<N, 1, 8, 1>(0, 8);
+                simd<float, N * 4> x4 = x8.template bit_cast_view<float, N, 8>().template select<N, 1, 4, 1>(0, 0) +
+                                        x8.template bit_cast_view<float, N, 8>().template select<N, 1, 4, 1>(0, 4);
+                simd<float, N * 2> x2 = x4.template bit_cast_view<float, N, 4>().template select<N, 1, 2, 1>(0, 0) +
+                                        x4.template bit_cast_view<float, N, 4>().template select<N, 1, 2, 1>(0, 2);
+                simd<float, N> x1 = x2.template select<N, 2>(0) + x2.template select<N, 2>(1);
+                return x1;
             };
 
             simd<float, S_v * C> s;
@@ -180,6 +187,18 @@ static void launch_gated_delta_net_grouped_esimd(const float *   q,
             const simd<float, C> zero = 0.0f;
 
             for (int64_t t = 0; t < n_updates; t += R) {
+                // the threads mostly wait for these loads otherwise
+                const int64_t tp = t + GDN_PREFETCH * R;
+                if (GDN_PREFETCH > 0 && tp < n_updates) {
+                    constexpr properties hints{ cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached> };
+                    for (int i = 0; i < R; ++i) {
+                        prefetch<uint64_t, S_v / 2>((const uint64_t *) (k_p + (tp + i) * sk2), hints);
+                        prefetch<float>(v_p + (tp + i) * sv2, hints);
+                        prefetch<float>(b_p + (tp + i) * sb2, hints);
+                    }
+                    prefetch<uint64_t, S_v / 2>((const uint64_t *) (q_p + (tp + R - 1) * sq2), hints);
+                    prefetch<float>(g_p + tp * sb2, hints);
+                }
                 simd<float, S_v * R> ks;
                 simd<float, C * R>   d; // v, then d
                 float                b[R];
@@ -188,28 +207,44 @@ static void launch_gated_delta_net_grouped_esimd(const float *   q,
                     d.template select<C, 1>(i * C)      = block_load<float, C>(v_p + (t + i) * sv2, properties{alignment<4>});
                     b[i]                                = b_p[(t + i) * sb2];
                 }
-                const simd<float, S_v> q_t   = block_load<float, S_v>(q_p + (t + R - 1) * sq2);
+                simd<float, S_v>       q_t   = block_load<float, S_v>(q_p + (t + R - 1) * sq2);
                 const float            g_val = exp(g_p[t * sb2]);
 
-                simd<float, C> out;
-                simd<float, C> kv[R];
-                for (int c = 0; c < C; ++c) {
-                    const simd<float, S_v> s_c = s.template select<S_v, 1>(c * S_v);
-                    for (int i = 0; i < R; ++i) {
-                        kv[i][c] = dot(s_c, ks.template select<S_v, 1>(i * S_v));
+                // dot products of k_0..k_R-1 and q with the state columns and with the earlier k. Row by row, so that the
+                // additions of one product do not wait for each other.
+                constexpr int NS = (R + 1) * C;
+                constexpr int NK = R * (R + 1) / 2;
+                simd<float, NS * VL> as = 0.0f;
+                simd<float, NK * VL> ak = 0.0f;
+                for (int r = 0; r < S_v; r += VL) {
+                    for (int c = 0; c < C; ++c) {
+                        for (int i = 0; i < R; ++i) {
+                            as.template select<VL, 1>((i * C + c) * VL) += s.template select<VL, 1>(c * S_v + r) * ks.template select<VL, 1>(i * S_v + r);
+                        }
+                        as.template select<VL, 1>((R * C + c) * VL) += s.template select<VL, 1>(c * S_v + r) * q_t.template select<VL, 1>(r);
                     }
-                    out[c] = dot(s_c, q_t);
+                    for (int i = 0, n = 0; i <= R; ++i) {
+                        for (int j = 0; j < i; ++j, ++n) { // i == R: q
+                            if (i < R) {
+                                ak.template select<VL, 1>(n * VL) += ks.template select<VL, 1>(i * S_v + r) * ks.template select<VL, 1>(j * S_v + r);
+                            } else {
+                                ak.template select<VL, 1>(n * VL) += q_t.template select<VL, 1>(r) * ks.template select<VL, 1>(j * S_v + r);
+                            }
+                        }
+                    }
                 }
+                simd<float, NS> kv = sums.template operator()<NS>(as); // [C, R + 1]
+                simd<float, NK> kk = sums.template operator()<NK>(ak);
 
-                out *= g_val;
-                for (int i = 0; i < R; ++i) {
-                    const simd<float, S_v> k_i = ks.template select<S_v, 1>(i * S_v);
-                    simd<float, C>         e   = d.template select<C, 1>(i * C) - g_val * kv[i];
-                    for (int j = 0; j < i; ++j) {
-                        e -= dot(k_i, ks.template select<S_v, 1>(j * S_v)) * d.template select<C, 1>(j * C);
+                kv *= g_val;
+                simd<float, C> out = kv.template select<C, 1>(R * C);
+                for (int i = 0, n = 0; i < R; ++i) {
+                    simd<float, C> e = d.template select<C, 1>(i * C) - kv.template select<C, 1>(i * C);
+                    for (int j = 0; j < i; ++j, ++n) {
+                        e -= (float) kk[n] * d.template select<C, 1>(j * C);
                     }
                     e *= b[i];
-                    out += dot(k_i, q_t) * e;
+                    out += (float) kk[NK - R + i] * e;
                     d.template select<C, 1>(i * C) = e;
                 }
 
@@ -763,7 +798,7 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
     if (src_pk == nullptr && !kda && S_v == 128 && g_ggml_sycl_enable_esimd && state_slot_stride % 4 == 0 && (uintptr_t) state_d % 16 == 0) {
-        constexpr int C      = 4;
+        constexpr int C      = 2; // 1, 4 and 8 are slower on Arc Pro B70
         int64_t       n_cols = S_v;
         if (g_ggml_sycl_enable_fusion && K == 1 && neq1 == H && neq3 == n_seqs && nek3 == n_seqs &&
             gdn_updates_per_token(dst, n_cols) == 3 && n_tokens % 3 == 0 && n_cols > 0 && n_cols % C == 0) {

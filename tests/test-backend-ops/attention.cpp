@@ -1967,6 +1967,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
     test_cases.emplace_back(new test_flash_attn_ext_swa(2, 16, 4096, 512, 2048));
+    // sparse masks in prompt batches (MQA)
+    for (std::array<int32_t, 4> permute : { std::array<int32_t, 4>{0, 1, 2, 3}, std::array<int32_t, 4>{0, 2, 1, 3} }) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {16, 1}, 20480, 65, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, permute, true, false, 2048));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {16, 1},  4096, 33, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, permute, true, false,   37));
+    }
     test_cases.emplace_back(new test_flash_attn_ext_swa(2, 16, 4096, 512, 2048, 129));
 
     // Sliding windows without the sparse hint: circular cache slots, empty splits, and partial blocks.
